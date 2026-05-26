@@ -14,11 +14,24 @@
 - 固定通过默认 WSL 环境调用 Docker
 - 可打包为 Windows EXE
 
-## 运行
+## 克隆后如何运行
+
+### 方式一：直接运行仓库内的 EXE
+
+1. 克隆项目
 
 ```powershell
-python src\app.py
+git clone http://10.191.6.229:8080/cdc/cdc-offshore/common/docker_start.git
+cd docker_start
 ```
+
+2. 直接运行根目录下的可执行文件
+
+```powershell
+.\docker_start_tool.exe
+```
+
+说明：当前仓库会同时管理源码和根目录下的 `docker_start_tool.exe`，Windows 用户拉取后可直接双击或命令行启动，无需先安装 Python 或重新打包。
 
 工具固定通过默认 WSL 环境执行 `wsl -- docker ps -a` 和 `wsl -- docker start <container>`。
 
@@ -31,7 +44,45 @@ newgrp docker
 
 执行后请完全关闭并重新打开 WSL，再重新运行工具。
 
-## 打包 EXE
+### 方式二：直接运行 Python 源码
+
+1. 克隆项目后，确认本机已安装 Python 3
+
+```powershell
+python --version
+```
+
+2. 直接启动程序
+
+```powershell
+python src\app.py
+```
+
+说明：当前项目运行时不依赖额外第三方库，Tkinter 为 Python 标准库的一部分；如果你的 Python 发行版未包含 Tkinter，需要先补装对应组件。
+
+### 方式三：重新打包 EXE
+
+1. 安装打包依赖
+
+```powershell
+python -m pip install -r scripts\requirements-dev.txt
+```
+
+2. 执行打包脚本
+
+```powershell
+scripts\build_exe.bat
+```
+
+3. 运行生成的 EXE
+
+```powershell
+.\docker_start_tool.exe
+```
+
+打包脚本内部会自动执行 PyInstaller，并将生成的文件复制到项目根目录。
+
+## 单独打包 EXE
 
 ```powershell
 scripts\build_exe.bat
@@ -43,6 +94,18 @@ scripts\build_exe.bat
 docker_start_tool.exe
 ```
 
+同时也会保留一份在：
+
+```text
+dist/docker_start_tool.exe
+```
+
+## 仓库中的 EXE 说明
+
+- 根目录 `docker_start_tool.exe` 会随源码一起纳入 Git，方便 Windows 用户拉取后直接使用
+- 如果修改了源码，需要重新执行 `scripts\build_exe.bat` 更新仓库中的 exe
+- `dist/` 目录仍然保持忽略，避免提交整套中间构建产物
+
 ## 目录结构
 
 ```text
@@ -53,9 +116,11 @@ docker_start/
 ├─ dist/
 ├─ scripts/
 │  ├─ build_exe.bat
+│  ├─ gitignore.example
 │  └─ requirements-dev.txt
 └─ src/
-	└─ app.py
+	├─ app.py
+	└─ docker_start/
 ```
 
 ## 说明

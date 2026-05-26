@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import re
+
+from .constants import CONTAINER_GROUPS, DOCKER_GROUP_FIX_COMMAND, GROUP_ALIASES, STATE_LABELS, TIME_UNIT_LABELS
+
+
+def normalize_docker_error(message: str) -> str:
+    lowered = message.lower()
+
+    if "permission denied while trying to connect to the docker api" in lowered:
+        return (
+            "WSL 中当前用户还不在 docker 用户组里，暂时无法继续使用本工具。\n\n"
+            "请先在 WSL 终端里把当前用户加入 docker 组，再重新打开本工具：\n\n"
+            "sudo usermod -aG docker $USER\n"
+            "newgrp docker\n\n"
+            "执行完成后，请完全关闭当前 WSL 会话，再重新打开 WSL，必要时重启 Windows 后再启动本工具。\n\n"
+            "如果执行后仍然失败，请再检查 Docker 服务是否已经启动。"
+        )
+
+    if "cannot connect to the docker daemon" in lowered:
+        return "Docker daemon 未启动，请先启动 Docker 后再重试。"
+
+    if "executable file not found" in lowered or "not found" in lowered:
+        return "WSL 中未找到 docker 命令，请确认 Docker 已安装在默认 WSL 环境中。"
+
+    return message
+
+
+def get_error_panel_content(message: str) -> tuple[str, str, str | None]:
+    if "docker 用户组" in message:
+        detail = (
+            "当前 WSL 用户还没有加入 docker 组，因此本工具暂时无法读取容器列表。\n\n"
+            "请打开修复终端，按提示依次执行下面两条命令，然后完全关闭并重新打开 WSL，再回到本工具点击“重新读取”。"
+        )
+        return "当前无法读取 Docker 容器", detail, DOCKER_GROUP_FIX_COMMAND
+
+    if "Docker daemon 未启动" in message:
+        detail = "Docker 服务当前没有启动。请先启动 Docker，再回到本工具点击“重新读取”。"
+        return "当前无法读取 Docker 容器", detail, None
+
+    if "未找到 docker 命令" in message:
+        detail = "默认 WSL 环境里没有可用的 docker 命令。请先确认 WSL 内已安装 Docker，并能在终端中直接执行 docker。"
+        return "当前无法读取 Docker 容器", detail, None
+
+    return "当前无法读取 Docker 容器", message, None
+
+
+def localize_duration(text: str) -> str:
+    result = text
+
+    for english, chinese in TIME_UNIT_LABELS.items():
+        result = re.sub(rf"\b(\d+)\s+{english}\b", rf"\1{chinese}", result, flags=re.IGNORECASE)
+
+    replacements = {
+        "less than a second": "不到 1 秒",
+        "about a minute": "约 1 分钟",
+        "about an hour": "约 1 小时",
+        "about a month": "约 1 个月",
+        "ago": "前",
+    }
+    for source, target in replacements.items():
+        result = re.sub(rf"\b{re.escape(source)}\b", target, result, flags=re.IGNORECASE)
+
+    result = re.sub(r"\s+前\b", "前", result)
+
+    return result
+
+
+def format_ports(ports: str) -> str:
+    if not ports.strip():
+        return "未映射"
+
+    host_ports: list[str] = []
+    for item in ports.split(","):
+        part = item.strip()
+        if not part:
+            continue
+
+        if "->" in part:
+            host, _container = [value.strip() for value in part.split("->", 1)]
+            host_port = host.rsplit(":", 1)[-1]
+            if host_port and host_port not in host_ports:
+                host_ports.append(host_port)
+
+    return ", ".join(host_ports) or "未映射"
+
+
+def extract_host_ports(ports: str) -> list[str]:
+    if not ports.strip():
+        return []
+
+    host_ports: list[str] = []
+    for item in ports.split(","):
+        part = item.strip()
+        if not part or "->" not in part:
+            continue
+
+        host, _container = [value.strip() for value in part.split("->", 1)]
+        host_port = host.rsplit(":", 1)[-1]
+        if host_port and host_port not in host_ports:
+            host_ports.append(host_port)
+
+    return host_ports
+
+
+def get_preferred_browser_port(ports: str) -> str | None:
+    if not ports.strip():
+        return None
+
+    fallback_ports: list[str] = []
+    for item in ports.split(","):
+        part = item.strip()
+        if not part or "->" not in part:
+            continue
+
+        host, container = [value.strip() for value in part.split("->", 1)]
+        host_port = host.rsplit(":", 1)[-1]
+        container_port = container.split("/", 1)[0]
+        if not host_port:
+            continue
+
+        if container_port == "80":
+            return host_port
+        if container_port == "443":
+            return host_port
+        if host_port not in fallback_ports:
+            fallback_ports.append(host_port)
+
+    return fallback_ports[0] if fallback_ports else None
+
+
+def format_state(state: str) -> str:
+    return STATE_LABELS.get(state.strip().lower(), state or "未知")
+
+
+def format_status_detail(status: str) -> str:
+    text = status.strip()
+    lowered = text.lower()
+
+    if lowered.startswith("up "):
+        return f"运行中，已持续 {localize_duration(text[3:].strip())}"
+
+    exited_match = re.match(r"Exited \((?P<code>\d+)\) (?P<duration>.+)", text, flags=re.IGNORECASE)
+    if exited_match:
+        code = exited_match.group("code")
+        duration = localize_duration(exited_match.group("duration"))
+        return f"已退出，代码 {code}，{duration}"
+
+    restarting_match = re.match(r"Restarting \((?P<code>\d+)\) (?P<duration>.+)", text, flags=re.IGNORECASE)
+    if restarting_match:
+        code = restarting_match.group("code")
+        duration = localize_duration(restarting_match.group("duration"))
+        return f"重启中，代码 {code}，{duration}"
+
+    if lowered == "created":
+        return "已创建，尚未启动"
+    if lowered == "paused":
+        return "已暂停"
+
+    return localize_duration(text)
+
+
+def get_container_group(container_name: str) -> str | None:
+    lowered_name = container_name.lower()
+    for group in CONTAINER_GROUPS:
+        aliases = GROUP_ALIASES.get(group, [group])
+        for alias in aliases:
+            if lowered_name.startswith(alias) or alias in lowered_name:
+                return group
+    return None

@@ -1,0 +1,41 @@
+{
+  "rules": [
+    {
+      "name": "bikerental",
+      "match": "contains",
+      "patterns": [
+        "bikerental",
+        "brs"
+      ]
+    },
+    {
+      "name": "seastyle",
+      "match": "contains",
+      "patterns": [
+        "seastyle",
+        "ss"
+      ]
+    },
+    {
+      "name": "www2",
+      "match": "contains",
+      "patterns": [
+        "www2"
+      ]
+    },
+    {
+      "name": "ysgear",
+      "match": "contains",
+      "patterns": [
+        "ysgear"
+      ]
+    },
+    {
+      "name": "ehs",
+      "match": "contains",
+      "patterns": [
+        "ehs"
+      ]
+    }
+  ]
+}

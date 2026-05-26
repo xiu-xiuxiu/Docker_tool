@@ -6,6 +6,7 @@
 
 - 查询当前机器上的全部容器（包括未运行容器）
 - 默认按 bikerental、seastyle、www2、ysgear、ehs 分组显示容器，未匹配的容器归入未分组
+- 支持在界面中管理分组规则，可新增例如 dealer 前缀分组，无需修改代码
 - 支持按容器名、端口、状态模糊搜索，只显示匹配结果
 - 展示容器名、端口、状态、详细信息
 - 端口只显示主机侧端口号，例如 8002
@@ -13,6 +14,14 @@
 - 选择单个容器并执行启动
 - 固定通过默认 WSL 环境调用 Docker
 - 可打包为 Windows EXE
+
+## 分组规则
+
+- 点击主界面的“管理分组”可以新增、更新、删除容器分组规则。
+- 分组管理窗口支持直接拖动排序，并提供高亮与提示条作为更明显的拖动反馈，保存后会按当前顺序显示分组。
+- 规则支持两种匹配方式：包含关键字、前缀匹配。
+- 例如希望 dealer 开头的容器进入 dealer 分组，可新增：分组名 dealer，匹配方式 前缀匹配，关键字 dealer。
+- 分组规则会保存到当前项目内的配置文件：[config/group_rules.json](config/group_rules.json)。
 
 ## 克隆后如何运行
 
@@ -28,10 +37,10 @@ cd docker_start
 2. 直接运行根目录下的可执行文件
 
 ```powershell
-.\docker_start_tool.exe
+.\Docker启动工具.exe
 ```
 
-说明：当前仓库会同时管理源码和根目录下的 `docker_start_tool.exe`，Windows 用户拉取后可直接双击或命令行启动，无需先安装 Python 或重新打包。
+说明：当前仓库会同时管理源码和根目录下的 `Docker启动工具.exe`，Windows 用户拉取后可直接双击或命令行启动，无需先安装 Python 或重新打包。
 
 工具固定通过默认 WSL 环境执行 `wsl -- docker ps -a` 和 `wsl -- docker start <container>`。
 
@@ -77,7 +86,7 @@ scripts\build_exe.bat
 3. 运行生成的 EXE
 
 ```powershell
-.\docker_start_tool.exe
+.\Docker启动工具.exe
 ```
 
 打包脚本内部会自动执行 PyInstaller，并将生成的文件复制到项目根目录。
@@ -91,18 +100,18 @@ scripts\build_exe.bat
 打包完成后可执行文件位于：
 
 ```text
-docker_start_tool.exe
+Docker启动工具.exe
 ```
 
 同时也会保留一份在：
 
 ```text
-dist/docker_start_tool.exe
+dist/Docker启动工具.exe
 ```
 
 ## 仓库中的 EXE 说明
 
-- 根目录 `docker_start_tool.exe` 会随源码一起纳入 Git，方便 Windows 用户拉取后直接使用
+- 根目录 `Docker启动工具.exe` 会随源码一起纳入 Git，方便 Windows 用户拉取后直接使用
 - 如果修改了源码，需要重新执行 `scripts\build_exe.bat` 更新仓库中的 exe
 - `dist/` 目录仍然保持忽略，避免提交整套中间构建产物
 
@@ -110,9 +119,11 @@ dist/docker_start_tool.exe
 
 ```text
 docker_start/
-├─ docker_start_tool.exe
+├─ Docker启动工具.exe
 ├─ README.md
+├─ assets/
 ├─ build/
+├─ config/
 ├─ dist/
 ├─ scripts/
 │  ├─ build_exe.bat

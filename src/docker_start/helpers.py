@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from .constants import CONTAINER_GROUPS, DOCKER_GROUP_FIX_COMMAND, GROUP_ALIASES, STATE_LABELS, TIME_UNIT_LABELS
+from .constants import DOCKER_GROUP_FIX_COMMAND, STATE_LABELS, TIME_UNIT_LABELS
 
 
 def normalize_docker_error(message: str) -> str:
@@ -161,11 +161,24 @@ def format_status_detail(status: str) -> str:
     return localize_duration(text)
 
 
-def get_container_group(container_name: str) -> str | None:
+def get_container_group(container_name: str, group_rules: list[dict[str, object]]) -> str | None:
     lowered_name = container_name.lower()
-    for group in CONTAINER_GROUPS:
-        aliases = GROUP_ALIASES.get(group, [group])
-        for alias in aliases:
-            if lowered_name.startswith(alias) or alias in lowered_name:
-                return group
+    for rule in group_rules:
+        group_name = str(rule.get("name", "")).strip()
+        if not group_name:
+            continue
+
+        match_mode = str(rule.get("match", "contains")).strip().lower()
+        patterns = rule.get("patterns", [])
+        if not isinstance(patterns, list):
+            continue
+
+        for pattern in patterns:
+            normalized_pattern = str(pattern).strip().lower()
+            if not normalized_pattern:
+                continue
+            if match_mode == "prefix" and lowered_name.startswith(normalized_pattern):
+                return group_name
+            if match_mode != "prefix" and normalized_pattern in lowered_name:
+                return group_name
     return None

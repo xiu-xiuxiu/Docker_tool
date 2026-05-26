@@ -3,3 +3,4 @@ build/
 dist/
 *.spec
 config.json
+assets/*.tmp

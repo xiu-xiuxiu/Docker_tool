@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+import sys
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
@@ -9,12 +11,13 @@ from tkinter import messagebox, ttk
 from .console import ConsoleWriter
 from .constants import (
     APP_TITLE,
-    CONTAINER_GROUPS,
     DOCKER_GROUP_FIX_TERMINAL_NOTICE,
+    GROUP_MATCH_LABELS,
     IDLE_STATUS_DETAIL,
     IDLE_STATUS_TITLE,
     STATE_ROW_TAGS,
 )
+from .group_rules import GroupRuleStore, clone_default_group_rules
 from .helpers import (
     format_ports,
     format_state,
@@ -30,13 +33,15 @@ class DockerStarterApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("1220x680")
-        self.root.minsize(760, 460)
+        self.root.geometry("1380x820")
+        self.root.minsize(980, 620)
 
         self.status_var = tk.StringVar(value=IDLE_STATUS_TITLE)
         self.status_detail_var = tk.StringVar(value=IDLE_STATUS_DETAIL)
         self.search_var = tk.StringVar()
         self.service = DockerService()
+        self.group_rule_store = GroupRuleStore()
+        self.group_rules = self.group_rule_store.load()
         self.console_writer = ConsoleWriter()
         self.containers: list[dict[str, str]] = []
         self.container_name_by_item_id: dict[str, str] = {}
@@ -51,6 +56,8 @@ class DockerStarterApp:
         self.service.set_console_writer(self.console_writer)
         self.configure_styles()
         self.build_ui()
+        self.apply_window_icon()
+        self.center_window(self.root)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.set_status("启动中", "正在读取容器列表，请稍候...", accent="info")
         self.root.after(150, self.console_writer.minimize_console)
@@ -89,10 +96,11 @@ class DockerStarterApp:
         ttk.Label(top_frame, text="搜索容器").grid(row=1, column=0, sticky="w", pady=(10, 0))
         search_entry = ttk.Entry(top_frame, textvariable=self.search_var)
         search_entry.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(10, 0))
+        ttk.Button(top_frame, text="管理分组", command=self.open_group_rules_dialog).grid(row=1, column=2, sticky="e", padx=(8, 0), pady=(10, 0))
         self.search_var.trace_add("write", self.on_search_changed)
 
         self.status_banner = tk.Frame(top_frame, bg="#e8f1ff", padx=12, pady=10)
-        self.status_banner.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        self.status_banner.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(12, 0))
         self.status_banner.columnconfigure(0, weight=1)
 
         self.status_title_label = tk.Label(
@@ -116,7 +124,7 @@ class DockerStarterApp:
         self.status_detail_label.grid(row=1, column=0, sticky="w", pady=(4, 0))
 
         self.progress = ttk.Progressbar(top_frame, mode="indeterminate")
-        self.progress.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self.progress.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(8, 0))
 
         self.content_frame = ttk.Frame(self.root, padding=(12, 0, 12, 12))
         self.content_frame.grid(row=1, column=0, sticky="nsew")
@@ -216,6 +224,36 @@ class DockerStarterApp:
 
     def show_idle_status(self) -> None:
         self.set_status(IDLE_STATUS_TITLE, IDLE_STATUS_DETAIL, accent="info")
+
+    def apply_window_icon(self) -> None:
+        if getattr(sys, "frozen", False):
+            base_dir = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        else:
+            base_dir = Path(__file__).resolve().parents[2]
+
+        icon_path = base_dir / "assets" / "docker_start.ico"
+        if not icon_path.exists():
+            return
+
+        try:
+            self.root.iconbitmap(default=str(icon_path))
+        except tk.TclError:
+            return
+
+    def center_window(self, window: tk.Misc, parent: tk.Misc | None = None) -> None:
+        window.update_idletasks()
+        width = max(window.winfo_width(), window.winfo_reqwidth())
+        height = max(window.winfo_height(), window.winfo_reqheight())
+
+        if parent is not None and parent.winfo_exists() and parent.winfo_ismapped():
+            parent.update_idletasks()
+            x = parent.winfo_rootx() + max((parent.winfo_width() - width) // 2, 24)
+            y = parent.winfo_rooty() + max((parent.winfo_height() - height) // 3, 24)
+        else:
+            x = max((window.winfo_screenwidth() - width) // 2, 24)
+            y = max((window.winfo_screenheight() - height) // 3, 24)
+
+        window.geometry(f"{width}x{height}+{x}+{y}")
 
     def set_main_content_visible(self, visible: bool) -> None:
         if visible:
@@ -373,17 +411,22 @@ class DockerStarterApp:
         self.populate_grouped_results()
 
     def populate_grouped_results(self) -> None:
-        grouped_containers: dict[str, list[dict[str, str]]] = {group: [] for group in CONTAINER_GROUPS}
+        grouped_containers: dict[str, list[dict[str, str]]] = {
+            str(rule["name"]): [] for rule in self.group_rules if str(rule.get("name", "")).strip()
+        }
         ungrouped_containers: list[dict[str, str]] = []
 
         for container in self.containers:
-            group_name = get_container_group(container["name"])
+            group_name = get_container_group(container["name"], self.group_rules)
             if group_name is None:
                 ungrouped_containers.append(container)
                 continue
             grouped_containers[group_name].append(container)
 
-        for group_name in CONTAINER_GROUPS:
+        for rule in self.group_rules:
+            group_name = str(rule.get("name", "")).strip()
+            if not group_name:
+                continue
             group_id = f"group:{group_name}"
             self.tree.insert("", "end", iid=group_id, text=group_name, open=True, tags=("group_row",))
             for container in self.sort_containers(grouped_containers[group_name]):
@@ -394,6 +437,306 @@ class DockerStarterApp:
             self.tree.insert("", "end", iid=group_id, text="未分组", open=True, tags=("group_row",))
             for container in self.sort_containers(ungrouped_containers):
                 self.insert_container_row(container, parent=group_id)
+
+    def open_group_rules_dialog(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("分组管理")
+        dialog.geometry("980x680")
+        dialog.minsize(860, 600)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.resizable(True, True)
+
+        rules = [
+            {
+                "name": str(rule.get("name", "")),
+                "match": str(rule.get("match", "contains")),
+                "patterns": [str(pattern) for pattern in rule.get("patterns", []) if str(pattern).strip()],
+            }
+            for rule in self.group_rules
+        ]
+        selected_rule_index: int | None = None
+        match_label_to_value = {label: value for value, label in GROUP_MATCH_LABELS.items()}
+
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(1, weight=1)
+
+        header = ttk.Frame(dialog, padding=(16, 16, 16, 8))
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, text="管理容器分组", style="StatusTitle.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            header,
+            text="例如新增 dealer 分组：组名填 dealer，匹配方式选择前缀匹配，关键字填 dealer。",
+        ).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(header, text="上方列表支持直接拖动排序，保存后会按当前顺序显示分组。").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        drag_feedback_var = tk.StringVar(value="提示：按住分组行上下拖动，可立即看到顺序变化。")
+        drag_feedback_label = tk.Label(
+            header,
+            textvariable=drag_feedback_var,
+            bg="#fff4e5",
+            fg="#9a4d00",
+            font=("Segoe UI", 11, "bold"),
+            anchor="w",
+            padx=12,
+            pady=8,
+        )
+        drag_feedback_label.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+
+        content = ttk.Frame(dialog, padding=(16, 0, 16, 0))
+        content.grid(row=1, column=0, sticky="nsew")
+        content.columnconfigure(0, weight=1)
+        content.rowconfigure(0, weight=1)
+
+        rule_tree = ttk.Treeview(content, columns=("name", "match", "patterns"), show="headings", height=12)
+        rule_tree.heading("name", text="分组名")
+        rule_tree.heading("match", text="匹配方式")
+        rule_tree.heading("patterns", text="关键字")
+        rule_tree.column("name", width=180, anchor="w")
+        rule_tree.column("match", width=140, anchor="center")
+        rule_tree.column("patterns", width=520, anchor="w")
+        rule_tree.grid(row=0, column=0, sticky="nsew")
+        rule_tree.tag_configure("dragging_rule", background="#fff1d6", foreground="#8a4b08")
+        rule_tree.tag_configure("drop_target_rule", background="#ffe2b8", foreground="#7a3f00")
+
+        scrollbar = ttk.Scrollbar(content, orient="vertical", command=rule_tree.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        rule_tree.configure(yscrollcommand=scrollbar.set)
+
+        form = ttk.LabelFrame(dialog, text="新增或更新规则", padding=16)
+        form.grid(row=2, column=0, sticky="ew", padx=16, pady=(12, 0))
+        form.columnconfigure(1, weight=1)
+
+        name_var = tk.StringVar()
+        match_var = tk.StringVar(value=GROUP_MATCH_LABELS["prefix"])
+        patterns_var = tk.StringVar()
+
+        ttk.Label(form, text="分组名").grid(row=0, column=0, sticky="w")
+        ttk.Entry(form, textvariable=name_var).grid(row=0, column=1, sticky="ew", padx=(8, 0))
+        ttk.Label(form, text="匹配方式").grid(row=1, column=0, sticky="w", pady=(12, 0))
+        match_combobox = ttk.Combobox(
+            form,
+            textvariable=match_var,
+            values=list(GROUP_MATCH_LABELS.values()),
+            state="readonly",
+        )
+        match_combobox.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=(12, 0))
+        ttk.Label(form, text="关键字").grid(row=2, column=0, sticky="w", pady=(12, 0))
+        ttk.Entry(form, textvariable=patterns_var).grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=(12, 0))
+        ttk.Label(form, text="多个关键字请用英文逗号分隔，例如 dealer,dealer-api").grid(row=3, column=1, sticky="w", pady=(6, 0))
+
+        footer = ttk.Frame(dialog, padding=16)
+        footer.grid(row=3, column=0, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+
+        ttk.Label(footer, text=f"配置文件位置：{self.group_rule_store.config_path}").grid(row=0, column=0, sticky="w")
+
+        button_bar = ttk.Frame(footer)
+        button_bar.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+
+        dragged_rule_index: int | None = None
+        drop_target_rule_index: int | None = None
+
+        def refresh_rule_tree(selected_index: int | None = None) -> None:
+            for item_id in rule_tree.get_children():
+                rule_tree.delete(item_id)
+
+            for index, rule in enumerate(rules):
+                match_mode = str(rule.get("match", "contains"))
+                tags: tuple[str, ...] = ()
+                if dragged_rule_index is not None and index == dragged_rule_index:
+                    tags = ("dragging_rule",)
+                elif drop_target_rule_index is not None and index == drop_target_rule_index:
+                    tags = ("drop_target_rule",)
+                rule_tree.insert(
+                    "",
+                    "end",
+                    iid=str(index),
+                    values=(
+                        str(rule.get("name", "")),
+                        GROUP_MATCH_LABELS.get(match_mode, match_mode),
+                        ", ".join(str(pattern) for pattern in rule.get("patterns", [])),
+                    ),
+                    tags=tags,
+                )
+
+            if selected_index is not None and 0 <= selected_index < len(rules):
+                selection_id = str(selected_index)
+                rule_tree.selection_set(selection_id)
+                rule_tree.focus(selection_id)
+
+        def load_rule_into_form(rule_index: int | None) -> None:
+            if rule_index is None or not (0 <= rule_index < len(rules)):
+                return
+
+            rule = rules[rule_index]
+            match_mode = str(rule.get("match", "contains"))
+            name_var.set(str(rule.get("name", "")))
+            match_var.set(GROUP_MATCH_LABELS.get(match_mode, match_mode))
+            patterns_var.set(", ".join(str(pattern) for pattern in rule.get("patterns", [])))
+
+        def clear_form() -> None:
+            nonlocal selected_rule_index
+            selected_rule_index = None
+            name_var.set("")
+            match_var.set(GROUP_MATCH_LABELS["prefix"])
+            patterns_var.set("")
+            for item_id in rule_tree.selection():
+                rule_tree.selection_remove(item_id)
+
+        def on_rule_selected(_event: object | None = None) -> None:
+            nonlocal selected_rule_index
+            selection = rule_tree.selection()
+            if not selection:
+                return
+
+            selected_rule_index = int(selection[0])
+            load_rule_into_form(selected_rule_index)
+
+        def move_rule(from_index: int, to_index: int) -> None:
+            nonlocal selected_rule_index, dragged_rule_index, drop_target_rule_index
+            if from_index == to_index or not (0 <= from_index < len(rules)) or not (0 <= to_index < len(rules)):
+                return
+
+            moved_rule = rules.pop(from_index)
+            rules.insert(to_index, moved_rule)
+            selected_rule_index = to_index
+            dragged_rule_index = to_index
+            drop_target_rule_index = to_index
+            refresh_rule_tree(to_index)
+            load_rule_into_form(to_index)
+            drag_feedback_var.set(f"正在拖动：{moved_rule['name']}，当前位置第 {to_index + 1} 项。")
+
+        def on_drag_start(event: tk.Event) -> None:
+            nonlocal dragged_rule_index, selected_rule_index, drop_target_rule_index
+            row_id = rule_tree.identify_row(event.y)
+            if not row_id:
+                dragged_rule_index = None
+                drop_target_rule_index = None
+                return
+
+            dragged_rule_index = int(row_id)
+            selected_rule_index = dragged_rule_index
+            drop_target_rule_index = dragged_rule_index
+            rule_tree.selection_set(row_id)
+            load_rule_into_form(dragged_rule_index)
+            refresh_rule_tree(dragged_rule_index)
+            drag_feedback_var.set(f"开始拖动：{rules[dragged_rule_index]['name']}，拖到目标位置后松手即可。")
+
+        def on_drag_motion(event: tk.Event) -> str | None:
+            nonlocal dragged_rule_index, drop_target_rule_index
+            if dragged_rule_index is None:
+                return None
+
+            target_row_id = rule_tree.identify_row(event.y)
+            if target_row_id:
+                target_index = int(target_row_id)
+            elif rules and event.y >= rule_tree.winfo_height() - 12:
+                target_index = len(rules) - 1
+            elif rules and event.y <= 12:
+                target_index = 0
+            else:
+                return None
+
+            drop_target_rule_index = target_index
+            if target_index != dragged_rule_index:
+                move_rule(dragged_rule_index, target_index)
+            else:
+                refresh_rule_tree(dragged_rule_index)
+                drag_feedback_var.set(f"正在拖动：{rules[dragged_rule_index]['name']}，当前位置第 {dragged_rule_index + 1} 项。")
+
+            return "break"
+
+        def on_drag_end(_event: tk.Event) -> None:
+            nonlocal dragged_rule_index, drop_target_rule_index
+            if dragged_rule_index is not None:
+                drag_feedback_var.set(f"拖动完成：{rules[dragged_rule_index]['name']} 当前位于第 {dragged_rule_index + 1} 项。")
+            dragged_rule_index = None
+            drop_target_rule_index = None
+            refresh_rule_tree(selected_rule_index)
+
+        def save_rule() -> None:
+            nonlocal selected_rule_index
+            name = name_var.get().strip()
+            match_label = match_var.get().strip()
+            match_mode = match_label_to_value.get(match_label, "")
+            patterns = [item.strip().lower() for item in patterns_var.get().split(",") if item.strip()]
+
+            if not name:
+                messagebox.showwarning("分组信息不完整", "请先填写分组名。", parent=dialog)
+                return
+
+            if match_mode not in GROUP_MATCH_LABELS:
+                messagebox.showwarning("匹配方式无效", "请选择有效的匹配方式。", parent=dialog)
+                return
+
+            if not patterns:
+                messagebox.showwarning("分组信息不完整", "请至少填写一个关键字。", parent=dialog)
+                return
+
+            normalized_name = name.lower()
+            for index, rule in enumerate(rules):
+                if index == selected_rule_index:
+                    continue
+                if str(rule.get("name", "")).strip().lower() == normalized_name:
+                    messagebox.showwarning("分组名重复", f"分组 {name} 已存在，请直接更新选中规则或更换名称。", parent=dialog)
+                    return
+
+            new_rule = {"name": name, "match": match_mode, "patterns": patterns}
+            if selected_rule_index is None:
+                rules.append(new_rule)
+                selected_rule_index = len(rules) - 1
+            else:
+                rules[selected_rule_index] = new_rule
+
+            refresh_rule_tree(selected_rule_index)
+            load_rule_into_form(selected_rule_index)
+
+        def delete_selected_rule() -> None:
+            nonlocal selected_rule_index
+            if selected_rule_index is None:
+                messagebox.showwarning("未选择规则", "请先在上方列表中选择一条规则。", parent=dialog)
+                return
+
+            del rules[selected_rule_index]
+            clear_form()
+            refresh_rule_tree()
+
+        def restore_defaults() -> None:
+            nonlocal rules
+            rules = clone_default_group_rules()
+            clear_form()
+            refresh_rule_tree()
+            drag_feedback_var.set("已恢复默认分组顺序，可继续拖动调整。")
+
+        def commit_rules() -> None:
+            try:
+                saved_rules = self.group_rule_store.save(rules)
+            except OSError as exc:
+                messagebox.showerror("保存失败", f"写入分组配置失败：{exc}", parent=dialog)
+                return
+
+            self.group_rules = saved_rules
+            self.populate_table()
+            self.set_status("分组已更新", f"已保存 {len(saved_rules)} 条分组规则", accent="success", reset_after_ms=3500)
+            dialog.destroy()
+
+        rule_tree.bind("<<TreeviewSelect>>", on_rule_selected)
+        rule_tree.bind("<ButtonPress-1>", on_drag_start, add="+")
+        rule_tree.bind("<B1-Motion>", on_drag_motion, add="+")
+        rule_tree.bind("<ButtonRelease-1>", on_drag_end, add="+")
+
+        ttk.Button(button_bar, text="新增或更新规则", command=save_rule).pack(side="left")
+        ttk.Button(button_bar, text="删除选中规则", command=delete_selected_rule).pack(side="left", padx=(8, 0))
+        ttk.Button(button_bar, text="恢复默认规则", command=restore_defaults).pack(side="left", padx=(8, 0))
+        ttk.Button(button_bar, text="取消", command=dialog.destroy).pack(side="right")
+        ttk.Button(button_bar, text="保存并关闭", command=commit_rules).pack(side="right", padx=(0, 8))
+
+        refresh_rule_tree()
+        dialog.wait_visibility()
+        self.center_window(dialog, self.root)
+        dialog.lift()
+        dialog.focus_set()
 
     def sort_containers(self, containers: list[dict[str, str]]) -> list[dict[str, str]]:
         return sorted(
@@ -552,17 +895,7 @@ class DockerStarterApp:
         ttk.Button(button_frame, text="关闭", command=dialog.destroy).pack(side="right")
 
         self.root.update_idletasks()
-        dialog.update_idletasks()
-        width = dialog.winfo_width()
-        height = dialog.winfo_height()
-        root_x = self.root.winfo_rootx()
-        root_y = self.root.winfo_rooty()
-        root_width = self.root.winfo_width()
-        root_height = self.root.winfo_height()
-        x = root_x + max((root_width - width) // 2, 24)
-        y = root_y + max((root_height - height) // 3, 24)
-        dialog.geometry(f"{width}x{height}+{x}+{y}")
-
+        self.center_window(dialog, self.root)
         dialog.focus_set()
         dialog.wait_visibility()
         dialog.lift()

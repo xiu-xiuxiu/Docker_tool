@@ -52,6 +52,7 @@ class DockerStarterApp:
         self.pending_success_status: tuple[str, str] | None = None
         self.error_fix_command: str | None = None
         self.startup_load_pending = True
+        self.modal_dialogs: list[tk.Toplevel] = []
 
         self.console_writer.ensure_console()
         self.service.set_console_writer(self.console_writer)
@@ -59,6 +60,8 @@ class DockerStarterApp:
         self.build_ui()
         self.apply_window_icon()
         self.center_window(self.root)
+        self.root.bind("<Unmap>", self.on_root_unmap, add="+")
+        self.root.bind("<Map>", self.on_root_map, add="+")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.show_startup_state()
         self.root.after(150, self.console_writer.minimize_console)
@@ -330,16 +333,56 @@ class DockerStarterApp:
         window.update_idletasks()
         width = max(window.winfo_width(), window.winfo_reqwidth())
         height = max(window.winfo_height(), window.winfo_reqheight())
+        screen_width = window.winfo_screenwidth()
+        screen_height = window.winfo_screenheight()
 
         if parent is not None and parent.winfo_exists() and parent.winfo_ismapped():
             parent.update_idletasks()
             x = parent.winfo_rootx() + max((parent.winfo_width() - width) // 2, 24)
-            y = parent.winfo_rooty() + max((parent.winfo_height() - height) // 3, 24)
+            y = parent.winfo_rooty() + max((parent.winfo_height() - height) // 4, 16)
         else:
-            x = max((window.winfo_screenwidth() - width) // 2, 24)
-            y = max((window.winfo_screenheight() - height) // 3, 24)
+            x = max((screen_width - width) // 2, 24)
+            y = max((screen_height - height) // 5, 24)
+
+        max_x = max(screen_width - width - 24, 24)
+        max_y = max(screen_height - height - 48, 24)
+        x = min(max(x, 24), max_x)
+        y = min(max(y, 24), max_y)
 
         window.geometry(f"{width}x{height}+{x}+{y}")
+
+    def register_modal_dialog(self, dialog: tk.Toplevel) -> None:
+        self.modal_dialogs.append(dialog)
+        dialog.bind("<Destroy>", lambda _event, current=dialog: self.unregister_modal_dialog(current), add="+")
+
+    def unregister_modal_dialog(self, dialog: tk.Toplevel) -> None:
+        self.modal_dialogs = [current for current in self.modal_dialogs if current.winfo_exists() and current != dialog]
+
+    def on_root_unmap(self, event: tk.Event) -> None:
+        if event.widget is not self.root or self.root.state() != "iconic":
+            return
+
+        for dialog in list(self.modal_dialogs):
+            if not dialog.winfo_exists():
+                self.unregister_modal_dialog(dialog)
+                continue
+            if dialog.grab_current() == dialog:
+                dialog.grab_release()
+            dialog.withdraw()
+
+    def on_root_map(self, event: tk.Event) -> None:
+        if event.widget is not self.root or self.root.state() == "iconic":
+            return
+
+        for dialog in list(self.modal_dialogs):
+            if not dialog.winfo_exists():
+                self.unregister_modal_dialog(dialog)
+                continue
+            dialog.deiconify()
+            self.center_window(dialog, self.root)
+            dialog.lift()
+            dialog.focus_force()
+            dialog.grab_set()
 
     def set_main_content_visible(self, visible: bool) -> None:
         if visible:
@@ -562,6 +605,7 @@ class DockerStarterApp:
         dialog.transient(self.root)
         dialog.grab_set()
         dialog.resizable(True, True)
+        self.register_modal_dialog(dialog)
 
         rules = [
             {
@@ -855,7 +899,7 @@ class DockerStarterApp:
         dialog.wait_visibility()
         self.center_window(dialog, self.root)
         dialog.lift()
-        dialog.focus_set()
+        dialog.focus_force()
 
     def sort_containers(self, containers: list[dict[str, str]]) -> list[dict[str, str]]:
         return sorted(
@@ -989,6 +1033,7 @@ class DockerStarterApp:
         dialog.transient(self.root)
         dialog.grab_set()
         dialog.resizable(True, True)
+        self.register_modal_dialog(dialog)
 
         frame = ttk.Frame(dialog, padding=16)
         frame.pack(fill="both", expand=True)
@@ -1017,7 +1062,7 @@ class DockerStarterApp:
 
         self.root.update_idletasks()
         self.center_window(dialog, self.root)
-        dialog.focus_set()
+        dialog.focus_force()
         dialog.wait_visibility()
         dialog.lift()
 

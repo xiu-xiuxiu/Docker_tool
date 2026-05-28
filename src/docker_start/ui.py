@@ -51,6 +51,7 @@ class DockerStarterApp:
         self.status_reset_job: str | None = None
         self.pending_success_status: tuple[str, str] | None = None
         self.error_fix_command: str | None = None
+        self.startup_load_pending = True
 
         self.console_writer.ensure_console()
         self.service.set_console_writer(self.console_writer)
@@ -59,7 +60,7 @@ class DockerStarterApp:
         self.apply_window_icon()
         self.center_window(self.root)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.set_status("启动中", "正在读取容器列表，请稍候...", accent="info")
+        self.show_startup_state()
         self.root.after(150, self.console_writer.minimize_console)
         self.root.after(80, self.refresh_containers)
 
@@ -136,6 +137,63 @@ class DockerStarterApp:
         self.error_panel.columnconfigure(0, weight=1)
         self.error_panel.rowconfigure(0, weight=1)
 
+        self.loading_panel = ttk.Frame(self.root, padding=(24, 12, 24, 24))
+        self.loading_panel.grid(row=1, column=0, sticky="nsew")
+        self.loading_panel.columnconfigure(0, weight=1)
+        self.loading_panel.rowconfigure(0, weight=1)
+
+        loading_card = tk.Frame(self.loading_panel, bg="#eef6ff", highlightbackground="#8ab4f8", highlightthickness=1, padx=28, pady=28)
+        loading_card.grid(row=0, column=0, sticky="n", pady=(24, 0))
+        loading_card.grid_columnconfigure(0, weight=1)
+
+        self.loading_panel_title_var = tk.StringVar(value="正在准备 Docker 环境")
+        self.loading_panel_detail_var = tk.StringVar(value="首次打开时，Windows 可能需要先唤醒 WSL 和 Docker，请稍候。")
+
+        tk.Label(
+            loading_card,
+            textvariable=self.loading_panel_title_var,
+            bg="#eef6ff",
+            fg="#0f3d91",
+            font=("Segoe UI", 16, "bold"),
+            anchor="w",
+            justify="left",
+        ).grid(row=0, column=0, sticky="ew")
+
+        tk.Label(
+            loading_card,
+            textvariable=self.loading_panel_detail_var,
+            bg="#eef6ff",
+            fg="#294a7a",
+            font=("Segoe UI", 12),
+            anchor="w",
+            justify="left",
+            wraplength=780,
+        ).grid(row=1, column=0, sticky="ew", pady=(12, 0))
+
+        self.loading_step_labels: list[tk.Label] = []
+        for row_index, step_text in enumerate(
+            [
+                "1. 正在唤醒 WSL 环境...",
+                "2. 等待 Docker 返回容器列表",
+                "3. 准备渲染容器分组",
+            ],
+            start=2,
+        ):
+            step_label = tk.Label(
+                loading_card,
+                text=step_text,
+                bg="#eef6ff",
+                fg="#6b7d99",
+                font=("Segoe UI", 11, "bold" if row_index == 2 else "normal"),
+                anchor="w",
+                justify="left",
+                wraplength=780,
+            )
+            step_label.grid(row=row_index, column=0, sticky="ew", pady=(10 if row_index == 2 else 6, 0))
+            self.loading_step_labels.append(step_label)
+
+        ttk.Button(self.loading_panel, text="继续等待并刷新", command=self.refresh_containers).grid(row=1, column=0, sticky="w", pady=(16, 0))
+
         error_card = tk.Frame(self.error_panel, bg="#fff7ed", highlightbackground="#f59e0b", highlightthickness=1, padx=24, pady=24)
         error_card.grid(row=0, column=0, sticky="n", pady=(24, 0))
         error_card.grid_columnconfigure(0, weight=1)
@@ -208,6 +266,7 @@ class DockerStarterApp:
         self.refresh_button = ttk.Button(self.action_frame, text="刷新容器列表", command=self.refresh_containers)
         self.refresh_button.pack(side="left", padx=(8, 0))
         ttk.Label(self.action_frame, textvariable=self.status_var).pack(side="right")
+        self.loading_panel.grid_remove()
         self.error_panel.grid_remove()
 
     def set_busy(self, busy: bool) -> None:
@@ -221,6 +280,33 @@ class DockerStarterApp:
             self.progress.start(12)
         else:
             self.progress.stop()
+
+    def set_loading_steps(self, current_step: str) -> None:
+        step_map = {
+            "wsl": (
+                ("1. 正在唤醒 WSL 环境...", "active"),
+                ("2. 等待 Docker 返回容器列表", "pending"),
+                ("3. 准备渲染容器分组", "pending"),
+            ),
+            "docker": (
+                ("1. 已唤醒 WSL 环境", "done"),
+                ("2. 正在读取 Docker 容器列表...", "active"),
+                ("3. 准备渲染容器分组", "pending"),
+            ),
+            "render": (
+                ("1. 已唤醒 WSL 环境", "done"),
+                ("2. 已读取 Docker 容器列表", "done"),
+                ("3. 正在渲染容器分组...", "active"),
+            ),
+        }
+        palette = {
+            "done": "#1f7a3e",
+            "active": "#b85c00",
+            "pending": "#6b7d99",
+        }
+        steps = step_map.get(current_step, step_map["wsl"])
+        for label, (text, state) in zip(self.loading_step_labels, steps):
+            label.configure(text=text, fg=palette[state], font=("Segoe UI", 11, "bold" if state == "active" else "normal"))
 
     def show_idle_status(self) -> None:
         self.set_status(IDLE_STATUS_TITLE, IDLE_STATUS_DETAIL, accent="info")
@@ -259,11 +345,28 @@ class DockerStarterApp:
         if visible:
             self.content_frame.grid()
             self.action_frame.grid()
+            self.loading_panel.grid_remove()
             self.error_panel.grid_remove()
             return
 
         self.content_frame.grid_remove()
         self.action_frame.grid_remove()
+
+    def show_loading_panel(self, title: str, detail: str) -> None:
+        self.loading_panel_title_var.set(title)
+        self.loading_panel_detail_var.set(detail)
+        self.set_loading_steps("wsl")
+        self.content_frame.grid_remove()
+        self.action_frame.grid_remove()
+        self.error_panel.grid_remove()
+        self.loading_panel.grid()
+
+    def show_startup_state(self) -> None:
+        self.show_loading_panel(
+            "正在准备 Docker 环境",
+            "首次打开时，Windows 可能需要先唤醒 WSL，再等待 Docker 返回容器列表，所以会比平时慢一些。界面已经启动完成，读取完成后会自动显示。",
+        )
+        self.set_status("启动中", "正在唤醒 WSL 和读取容器列表，请稍候...", accent="info")
 
     def show_error_panel(self, message: str) -> None:
         title, detail, fix_command = get_error_panel_content(message)
@@ -372,11 +475,21 @@ class DockerStarterApp:
         if self.task_running:
             return
 
+        if self.startup_load_pending and not self.containers:
+            self.show_loading_panel(
+                "正在准备 Docker 环境",
+                "首次打开时，通常会先慢在 WSL 冷启动，然后才是 Docker 返回列表。读取完成后会自动切换到容器列表。",
+            )
+        elif self.startup_load_pending:
+            self.set_loading_steps("wsl")
         self.set_status("刷新中", "正在读取最新容器列表，请稍候...", accent="info")
+        self.set_loading_steps("docker")
         self.run_in_background(self.service.list_containers, self.on_refresh_success, self.on_refresh_error)
 
     def on_refresh_success(self, result: object) -> None:
+        self.set_loading_steps("render")
         self.containers = list(result)
+        self.startup_load_pending = False
         self.set_main_content_visible(True)
         self.populate_table()
         if self.pending_success_status is not None:
@@ -392,6 +505,9 @@ class DockerStarterApp:
         self.populate_table()
         self.show_error_panel(str(error))
         self.set_status("读取失败", str(error), accent="error")
+        if self.startup_load_pending:
+            self.startup_load_pending = False
+            messagebox.showerror("工具加载失败", str(error), parent=self.root)
 
     def on_search_changed(self, *args: object) -> None:
         self.populate_table()
@@ -611,6 +727,9 @@ class DockerStarterApp:
             nonlocal dragged_rule_index, selected_rule_index, drop_target_rule_index
             row_id = rule_tree.identify_row(event.y)
             if not row_id:
+                clear_form()
+                refresh_rule_tree()
+                drag_feedback_var.set("已取消当前选中。现在可以直接填写下方表单来新增分组。")
                 dragged_rule_index = None
                 drop_target_rule_index = None
                 return
@@ -795,7 +914,9 @@ class DockerStarterApp:
             return None
 
         if container["state"].strip().lower() != "running":
-            return None
+            self.tree.selection_set(item_id)
+            self.start_selected_container()
+            return "break"
 
         browser_port = get_preferred_browser_port(container["ports"])
         if not browser_port:

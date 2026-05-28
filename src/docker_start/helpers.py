@@ -24,6 +24,15 @@ def normalize_docker_error(message: str) -> str:
     if "executable file not found" in lowered or "not found" in lowered:
         return "WSL 中未找到 docker 命令，请确认 Docker 已安装在默认 WSL 环境中。"
 
+    if "windows subsystem for linux has no installed distributions" in lowered or "wsl has no installed distributions" in lowered:
+        return "未检测到可用的 WSL 发行版。请先安装并初始化一个 WSL 发行版，然后再运行本工具。"
+
+    if "wsl is not supported with your current machine configuration" in lowered or "please enable the virtual machine platform windows feature" in lowered:
+        return "当前系统中的 WSL 环境不可用。请先启用 WSL 和 Virtual Machine Platform 功能，并重启系统后再运行本工具。"
+
+    if "the system cannot find the path specified" in lowered and "wsl" in lowered:
+        return "当前系统中的 WSL 环境异常。请先确认 WSL 已正确安装并可在终端中正常运行。"
+
     return message
 
 
@@ -42,6 +51,18 @@ def get_error_panel_content(message: str) -> tuple[str, str, str | None]:
     if "未找到 docker 命令" in message:
         detail = "默认 WSL 环境里没有可用的 docker 命令。请先确认 WSL 内已安装 Docker，并能在终端中直接执行 docker。"
         return "当前无法读取 Docker 容器", detail, None
+
+    if "未检测到可用的 WSL 发行版" in message:
+        detail = "当前系统里没有可用的 WSL 发行版，因此工具无法通过 WSL 调用 Docker。请先安装并初始化一个发行版，再重新打开工具。"
+        return "工具加载失败", detail, None
+
+    if "当前系统中的 WSL 环境不可用" in message:
+        detail = "当前机器上的 WSL 功能还不能正常工作。请先启用 WSL 和 Virtual Machine Platform，并在重启后确认 wsl 命令可用。"
+        return "工具加载失败", detail, None
+
+    if "当前系统中的 WSL 环境异常" in message or "未找到 WSL" in message:
+        detail = "当前无法正常调用 WSL，因此工具无法加载容器列表。请先确认 wsl 命令可在终端中正常运行，再重新打开工具。"
+        return "工具加载失败", detail, None
 
     return "当前无法读取 Docker 容器", message, None
 

@@ -14,6 +14,21 @@ class DockerCommandError(RuntimeError):
 
 
 class DockerService:
+    UBUNTU_LAUNCHER_CANDIDATES = (
+        "ubuntu",
+        "ubuntu.exe",
+        "ubuntu2404",
+        "ubuntu2404.exe",
+        "ubuntu2204",
+        "ubuntu2204.exe",
+        "ubuntu2004",
+        "ubuntu2004.exe",
+        "ubuntu1804",
+        "ubuntu1804.exe",
+    )
+    LIST_CONTAINERS_RETRY_COUNT = 3
+    LIST_CONTAINERS_RETRY_DELAY_SECONDS = 4.0
+
     def __init__(self) -> None:
         self.console_writer = None
 
@@ -21,11 +36,46 @@ class DockerService:
         self.console_writer = console_writer
 
     def resolve_command(self) -> list[str]:
-        wsl_path = shutil.which("wsl") or shutil.which("wsl.exe")
+        wsl_path = self.resolve_wsl_path()
         if not wsl_path:
             raise DockerCommandError("未找到 WSL。请先安装并启用 WSL 后再运行此工具。")
 
         return [wsl_path, "--", "docker"]
+
+    def resolve_wsl_path(self) -> str | None:
+        return shutil.which("wsl") or shutil.which("wsl.exe")
+
+    def resolve_ubuntu_launcher_path(self) -> str | None:
+        for candidate in self.UBUNTU_LAUNCHER_CANDIDATES:
+            resolved = shutil.which(candidate)
+            if resolved:
+                return resolved
+        return None
+
+    def warmup_wsl(self) -> None:
+        wsl_path = self.resolve_wsl_path()
+        if not wsl_path:
+            return
+
+        try:
+            subprocess.run(
+                [wsl_path, "--", "sh", "-lc", "exit 0"],
+                capture_output=True,
+                check=False,
+            )
+        except OSError:
+            return
+
+    def is_retryable_list_error(self, message: str) -> bool:
+        lowered = message.lower()
+        keywords = (
+            "timeout",
+            "timed out",
+            "deadline exceeded",
+            "context deadline exceeded",
+            "i/o timeout",
+        )
+        return any(keyword in lowered for keyword in keywords)
 
     def decode_output(self, payload: bytes) -> str:
         if not payload:
@@ -95,7 +145,23 @@ class DockerService:
         return stdout_text
 
     def list_containers(self) -> list[dict[str, str]]:
-        output = self.run("ps", "-a", "--format", "{{json .}}")
+        self.warmup_wsl()
+
+        last_error: DockerCommandError | None = None
+        for attempt in range(self.LIST_CONTAINERS_RETRY_COUNT):
+            try:
+                output = self.run("ps", "-a", "--format", "{{json .}}")
+                break
+            except DockerCommandError as exc:
+                last_error = exc
+                if attempt >= self.LIST_CONTAINERS_RETRY_COUNT - 1 or not self.is_retryable_list_error(str(exc)):
+                    raise
+                time.sleep(self.LIST_CONTAINERS_RETRY_DELAY_SECONDS)
+        else:
+            if last_error is not None:
+                raise last_error
+            output = ""
+
         containers: list[dict[str, str]] = []
 
         for line in output.splitlines():
@@ -182,26 +248,28 @@ class DockerService:
         return None
 
     def open_container_shell(self, container_name: str) -> None:
-        wsl_command = subprocess.list2cmdline([*self.resolve_command(), "exec", "-it", container_name, "bash"])
-        fallback_command = subprocess.list2cmdline([*self.resolve_command(), "exec", "-it", container_name, "sh"])
-        safe_container_name = container_name.replace("'", "''")
+        ubuntu_launcher = self.resolve_ubuntu_launcher_path()
+        if not ubuntu_launcher:
+            raise DockerCommandError("未找到 Ubuntu 启动器。请先安装 Ubuntu 发行版并启用其命令别名后再重试。")
+
+        escaped_name = container_name.replace("'", "'\"'\"'")
         script = (
-            f"$Host.UI.RawUI.WindowTitle = '容器终端 - {safe_container_name}'; "
-            f"{wsl_command}; "
-            f"if ($LASTEXITCODE -ne 0) {{ {fallback_command} }}"
+            f"docker exec -it '{escaped_name}' bash "
+            f"|| docker exec -it '{escaped_name}' sh; "
+            "exec bash -i"
         )
         try:
             subprocess.Popen(
-                ["powershell.exe", "-NoExit", "-Command", script],
+                [ubuntu_launcher, "run", "bash", "-lc", script],
                 creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
             )
         except OSError as exc:
             raise DockerCommandError(f"无法打开容器终端: {exc}") from exc
 
     def open_docker_group_fix_terminal(self) -> None:
-        wsl_path = shutil.which("wsl") or shutil.which("wsl.exe")
-        if not wsl_path:
-            raise DockerCommandError("未找到 WSL。请先安装并启用 WSL 后再运行此工具。")
+        ubuntu_launcher = self.resolve_ubuntu_launcher_path()
+        if not ubuntu_launcher:
+            raise DockerCommandError("未找到 Ubuntu 启动器。请先安装 Ubuntu 发行版并启用其命令别名后再重试。")
 
         history_script = (
             "printf '\nDocker 权限修复命令已准备好。\\n'; "
@@ -213,7 +281,7 @@ class DockerService:
         )
         try:
             subprocess.Popen(
-                [wsl_path, "bash", "-lc", history_script],
+                [ubuntu_launcher, "run", "bash", "-lc", history_script],
                 creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
             )
         except OSError as exc:

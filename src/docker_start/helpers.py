@@ -9,6 +9,9 @@ from .constants import DOCKER_GROUP_FIX_COMMAND, STATE_LABELS, TIME_UNIT_LABELS
 def normalize_docker_error(message: str) -> str:
     lowered = message.lower()
 
+    if any(keyword in lowered for keyword in ("context deadline exceeded", "deadline exceeded", "i/o timeout", "timed out", "timeout")):
+        return "读取 Docker 数据超时。通常是首次唤醒 WSL 或 Docker 过慢导致的；工具已自动重试。请先稍等片刻，再点击“重新读取”。"
+
     if "permission denied while trying to connect to the docker api" in lowered:
         return (
             "WSL 中当前用户还不在 docker 用户组里，暂时无法继续使用本工具。\n\n"

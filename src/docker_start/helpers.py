@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 import re
 
 from .constants import DOCKER_GROUP_FIX_COMMAND, STATE_LABELS, TIME_UNIT_LABELS
@@ -36,6 +37,14 @@ def normalize_docker_error(message: str) -> str:
     return message
 
 
+def format_elapsed_seconds(seconds: float) -> str:
+    if seconds < 1:
+        return f"{seconds * 1000:.0f} 毫秒"
+    if seconds < 10:
+        return f"{seconds:.1f} 秒"
+    return f"{seconds:.0f} 秒"
+
+
 def get_error_panel_content(message: str) -> tuple[str, str, str | None]:
     if "docker 用户组" in message:
         detail = (
@@ -65,6 +74,125 @@ def get_error_panel_content(message: str) -> tuple[str, str, str | None]:
         return "工具加载失败", detail, None
 
     return "当前无法读取 Docker 容器", message, None
+
+
+def format_inspect_timestamp(value: object) -> str:
+    text = str(value or "").strip()
+    if not text or text.startswith("0001-01-01"):
+        return "未知"
+
+    normalized = text.replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return text.replace("T", " ")
+
+    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_container_exit_reason(inspect_data: dict[str, object] | None) -> str:
+    if not inspect_data:
+        return "未拿到容器 inspect 信息。"
+
+    state = inspect_data.get("State")
+    if not isinstance(state, dict):
+        return "容器未返回可用的状态详情。"
+
+    status = str(state.get("Status", "") or "").strip()
+    exit_code = str(state.get("ExitCode", "") or "").strip()
+    error = str(state.get("Error", "") or "").strip()
+    oom_killed = bool(state.get("OOMKilled", False))
+    finished_at = format_inspect_timestamp(state.get("FinishedAt"))
+
+    parts: list[str] = []
+    if status:
+        parts.append(f"当前状态：{format_state(status)}")
+    if exit_code and exit_code != "0":
+        parts.append(f"退出码：{exit_code}")
+    elif exit_code:
+        parts.append(f"退出码：{exit_code}")
+    if oom_killed:
+        parts.append("容器曾被系统因内存不足强制终止")
+    if error:
+        parts.append(f"Docker 返回错误：{error}")
+    if finished_at != "未知":
+        parts.append(f"最近结束时间：{finished_at}")
+
+    return "；".join(parts) if parts else "最近没有拿到明确的退出原因。"
+
+
+def extract_recent_error_logs(logs: str, max_lines: int = 25) -> str:
+    cleaned_lines = [line.rstrip() for line in logs.splitlines() if line.strip()]
+    if not cleaned_lines:
+        return "最近没有读取到日志输出。"
+
+    keywords = ("error", "exception", "traceback", "failed", "fatal", "panic", "denied", "refused", "timeout")
+    matched_lines = [line for line in cleaned_lines if any(keyword in line.lower() for keyword in keywords)]
+    selected = matched_lines[-max_lines:] if matched_lines else cleaned_lines[-max_lines:]
+    return "\n".join(selected)
+
+
+def extract_recent_log_lines(logs: str, max_lines: int = 20) -> str:
+    cleaned_lines = [line.rstrip() for line in logs.splitlines() if line.strip()]
+    if not cleaned_lines:
+        return "最近没有读取到日志输出。"
+
+    return "\n".join(cleaned_lines[-max_lines:])
+
+
+def build_container_diagnostic_report(
+    container: dict[str, str],
+    inspect_data: dict[str, object] | None,
+    logs: str,
+    action_label: str | None = None,
+    elapsed_seconds: float | None = None,
+    max_lines: int = 20,
+) -> str:
+    header_lines = [f"容器：{container['name']}"]
+    if action_label:
+        header_lines.append(f"操作：{action_label}")
+    if elapsed_seconds is not None:
+        header_lines.append(f"耗时：{format_elapsed_seconds(elapsed_seconds)}")
+    header_lines.append(f"列表状态：{format_status_detail(container['status'])}")
+    header_lines.append(f"退出原因：{get_container_exit_reason(inspect_data)}")
+
+    log_lines = extract_recent_log_lines(logs, max_lines=max_lines)
+    return "\n".join(header_lines + ["", "最近日志：", log_lines])
+
+
+def build_container_error_summary(
+    container: dict[str, str],
+    inspect_data: dict[str, object] | None,
+    logs: str,
+    action_label: str | None = None,
+    elapsed_seconds: float | None = None,
+    max_lines: int = 20,
+) -> str:
+    summary_lines = [f"容器：{container['name']}"]
+    if action_label:
+        summary_lines.append(f"最近操作：{action_label}")
+    if elapsed_seconds is not None:
+        summary_lines.append(f"耗时：{format_elapsed_seconds(elapsed_seconds)}")
+    summary_lines.append(f"当前状态：{format_status_detail(container['status'])}")
+    summary_lines.append("")
+    summary_lines.append("最近日志：")
+    summary_lines.append(extract_recent_log_lines(logs, max_lines=max_lines))
+    return "\n".join(summary_lines)
+
+
+def build_operation_error_message(action_label: str, error: str, elapsed_seconds: float | None = None) -> str:
+    parts = [f"{action_label}失败：{error}"]
+    if elapsed_seconds is not None:
+        parts.append(f"本次调用耗时 {format_elapsed_seconds(elapsed_seconds)}")
+
+    if "docker 用户组" in error:
+        parts.append("建议先点击“打开修复终端”，按提示把当前 WSL 用户加入 docker 组。")
+    elif "Docker daemon 未启动" in error:
+        parts.append("请先确认 Docker Desktop 或 WSL 内的 Docker 服务已经启动。")
+    elif "未找到 docker 命令" in error:
+        parts.append("请先确认默认 WSL 环境中可以直接执行 docker。")
+
+    return "\n".join(parts)
 
 
 def localize_duration(text: str) -> str:

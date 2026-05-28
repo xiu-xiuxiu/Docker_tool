@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import threading
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 import webbrowser
@@ -19,6 +20,10 @@ from .constants import (
 )
 from .group_rules import GroupRuleStore, clone_default_group_rules
 from .helpers import (
+    build_container_diagnostic_report,
+    build_container_error_summary,
+    build_operation_error_message,
+    format_elapsed_seconds,
     format_ports,
     format_state,
     format_status_detail,
@@ -30,6 +35,8 @@ from .services import DockerCommandError, DockerService
 
 
 class DockerStarterApp:
+    DEFAULT_LOG_TAIL = 20
+
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(APP_TITLE)
@@ -49,7 +56,7 @@ class DockerStarterApp:
         self.task_running = False
         self.context_menu: tk.Menu | None = None
         self.status_reset_job: str | None = None
-        self.pending_success_status: tuple[str, str] | None = None
+        self.pending_success_status: tuple[str, str, str] | None = None
         self.error_fix_command: str | None = None
         self.startup_load_pending = True
         self.modal_dialogs: list[tk.Toplevel] = []
@@ -230,7 +237,7 @@ class DockerStarterApp:
         ttk.Button(self.error_panel, text="重新读取", command=self.refresh_containers).grid(row=1, column=0, sticky="w", padx=(140, 0), pady=(16, 0))
 
         columns = ("ports", "state", "status")
-        self.tree = ttk.Treeview(self.content_frame, columns=columns, show="tree headings", height=16)
+        self.tree = ttk.Treeview(self.content_frame, columns=columns, show="tree headings", height=16, selectmode="extended")
         self.tree.heading("#0", text="分组 / 容器")
         self.tree.heading("ports", text="端口")
         self.tree.heading("state", text="状态")
@@ -264,8 +271,8 @@ class DockerStarterApp:
         self.start_button.pack(side="left")
         self.stop_button = ttk.Button(self.action_frame, text="停止选中容器", command=self.stop_selected_container)
         self.stop_button.pack(side="left", padx=(8, 0))
-        self.exec_button = ttk.Button(self.action_frame, text="进入容器终端", command=self.open_selected_container_shell)
-        self.exec_button.pack(side="left", padx=(8, 0))
+        self.restart_button = ttk.Button(self.action_frame, text="重启选中容器", command=self.restart_selected_container)
+        self.restart_button.pack(side="left", padx=(8, 0))
         self.refresh_button = ttk.Button(self.action_frame, text="刷新容器列表", command=self.refresh_containers)
         self.refresh_button.pack(side="left", padx=(8, 0))
         ttk.Label(self.action_frame, textvariable=self.status_var).pack(side="right")
@@ -277,7 +284,7 @@ class DockerStarterApp:
         state = "disabled" if busy else "normal"
         self.start_button.configure(state=state)
         self.stop_button.configure(state=state)
-        self.exec_button.configure(state=state)
+        self.restart_button.configure(state=state)
         self.refresh_button.configure(state=state)
         if busy:
             self.progress.start(12)
@@ -479,6 +486,300 @@ class DockerStarterApp:
 
         return self.container_by_item_id.get(selection[0])
 
+    def get_selected_containers(self) -> list[dict[str, str]]:
+        selected_containers: list[dict[str, str]] = []
+        seen_names: set[str] = set()
+        for item_id in self.tree.selection():
+            container = self.container_by_item_id.get(item_id)
+            if not container:
+                continue
+            container_name = container["name"]
+            if container_name in seen_names:
+                continue
+            selected_containers.append(container)
+            seen_names.add(container_name)
+        return selected_containers
+
+    def get_single_selected_container(self, action_label: str) -> dict[str, str] | None:
+        containers = self.get_selected_containers()
+        if not containers:
+            self.show_usage_guidance("未选择容器", f"请先在列表中选中一个容器，然后再执行“{action_label}”。")
+            return None
+        if len(containers) > 1:
+            self.show_usage_guidance("选择过多", f"“{action_label}”当前一次只支持一个容器。请改为只选中一个容器后再执行。")
+            return None
+        return containers[0]
+
+    def get_actionable_containers(self, action_key: str) -> list[dict[str, str]]:
+        containers = self.get_selected_containers()
+        if not containers:
+            action_name = {"start": "启动", "stop": "停止", "restart": "重启"}.get(action_key, "操作")
+            self.show_usage_guidance("未选择容器", f"请先在列表中选中一个或多个容器，再执行“{action_name}”。")
+            return []
+
+        if action_key == "start":
+            actionable = [container for container in containers if container["state"].strip().lower() != "running"]
+            if not actionable:
+                self.show_usage_guidance("无需启动", "当前选中的容器都已经在运行中。")
+                return []
+        elif action_key == "stop":
+            actionable = [container for container in containers if container["state"].strip().lower() == "running"]
+            if not actionable:
+                self.show_usage_guidance("无需停止", "当前选中的容器都不是运行中状态。")
+                return []
+        else:
+            actionable = containers
+
+        skipped_count = len(containers) - len(actionable)
+        if skipped_count > 0:
+            self.set_status("已自动过滤部分容器", f"本次已忽略 {skipped_count} 个当前状态不适合该操作的容器。", accent="info", reset_after_ms=2500)
+        return actionable
+
+    def find_cached_container(self, container_name: str) -> dict[str, str] | None:
+        for container in self.containers:
+            if container["name"] == container_name:
+                return container
+        return None
+
+    def collect_container_diagnostics(self, container_name: str, logs_tail: int = 200) -> dict[str, object]:
+        container = self.find_cached_container(container_name) or {
+            "id": "",
+            "name": container_name,
+            "image": "",
+            "ports": "",
+            "status": "未知",
+            "state": "unknown",
+        }
+
+        try:
+            latest_container = self.service.get_container(container_name)
+        except DockerCommandError:
+            latest_container = None
+        if latest_container is not None:
+            container = latest_container
+
+        inspect_data: dict[str, object] | None = None
+        inspect_error: str | None = None
+        try:
+            inspect_data = self.service.inspect_container(container_name)
+        except DockerCommandError as exc:
+            inspect_error = str(exc)
+
+        try:
+            logs = self.service.get_container_logs(container_name, tail=logs_tail)
+        except DockerCommandError as exc:
+            logs = f"读取日志失败：{exc}"
+
+        report = build_container_diagnostic_report(container, inspect_data, logs, max_lines=logs_tail)
+        if inspect_error:
+            report = f"{report}\n\ninspect 读取失败：{inspect_error}"
+
+        state_payload = inspect_data.get("State") if isinstance(inspect_data, dict) else None
+        if isinstance(state_payload, dict):
+            still_running = bool(state_payload.get("Running", False))
+        else:
+            still_running = container["state"].strip().lower() == "running"
+
+        return {
+            "container": container,
+            "inspect_data": inspect_data,
+            "logs": logs,
+            "report": report,
+            "error_summary": build_container_error_summary(container, inspect_data, logs, max_lines=logs_tail),
+            "still_running": still_running,
+        }
+
+    def resolve_requested_log_tail(self, raw_value: str, parent: tk.Misc | None = None) -> int | None:
+        raw_value = raw_value.strip()
+        if not raw_value:
+            return self.DEFAULT_LOG_TAIL
+
+        try:
+            requested = int(raw_value)
+        except ValueError:
+            self.set_status("日志条数无效", f"请输入正整数日志条数，或留空使用默认 {self.DEFAULT_LOG_TAIL} 条。", accent="warning")
+            messagebox.showwarning("日志条数无效", f"请输入正整数日志条数，或留空使用默认 {self.DEFAULT_LOG_TAIL} 条。", parent=parent or self.root)
+            return None
+
+        if requested <= 0:
+            self.set_status("日志条数无效", "日志条数必须大于 0。", accent="warning")
+            messagebox.showwarning("日志条数无效", "日志条数必须大于 0。", parent=parent or self.root)
+            return None
+
+        return min(requested, 5000)
+
+    def collect_operation_diagnostics(self, container_names: list[str], action_key: str) -> list[dict[str, object]]:
+        action_label = {"start": "启动", "restart": "重启"}.get(action_key, action_key)
+        operation = self.service.start_container if action_key == "start" else self.service.restart_container
+        diagnostics: list[dict[str, object]] = []
+        for container_name in container_names:
+            started_at = time.perf_counter()
+            error_message: str | None = None
+            try:
+                operation(container_name)
+            except DockerCommandError as exc:
+                error_message = str(exc)
+            elapsed_seconds = time.perf_counter() - started_at
+
+            diagnostic = self.collect_container_diagnostics(container_name, logs_tail=20)
+            diagnostic["name"] = container_name
+            diagnostic["ok"] = error_message is None
+            diagnostic["error"] = error_message
+            diagnostic["elapsed_seconds"] = elapsed_seconds
+            diagnostic["action_label"] = action_label
+            if error_message:
+                diagnostic["report"] = f"{build_operation_error_message(action_label, error_message, elapsed_seconds)}\n\n{diagnostic['report']}"
+            else:
+                diagnostic["report"] = build_container_diagnostic_report(
+                    diagnostic["container"],
+                    diagnostic["inspect_data"],
+                    diagnostic["logs"],
+                    action_label=action_label,
+                    elapsed_seconds=elapsed_seconds,
+                    max_lines=20,
+                )
+            diagnostic["error_summary"] = build_container_error_summary(
+                diagnostic["container"],
+                diagnostic["inspect_data"],
+                diagnostic["logs"],
+                action_label=action_label,
+                elapsed_seconds=elapsed_seconds,
+                    max_lines=20,
+            )
+            diagnostics.append(diagnostic)
+        return diagnostics
+
+    def open_container_diagnostics_dialog(self, diagnostic: dict[str, object]) -> None:
+        container = dict(diagnostic["container"])
+        action_label = str(diagnostic.get("action_label", "") or "")
+        elapsed_seconds = diagnostic.get("elapsed_seconds")
+        initial_tail = diagnostic.get("requested_log_tail") if isinstance(diagnostic.get("requested_log_tail"), int) else self.DEFAULT_LOG_TAIL
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("容器最近日志")
+        dialog.geometry("920x640")
+        dialog.minsize(780, 560)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.resizable(True, True)
+        self.register_modal_dialog(dialog)
+
+        frame = ttk.Frame(dialog, padding=16)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+        frame.rowconfigure(5, weight=1)
+
+        ttk.Label(frame, text="容器", style="StatusTitle.TLabel").grid(row=0, column=0, sticky="nw", padx=(0, 12))
+        ttk.Label(frame, text=container["name"]).grid(row=0, column=1, sticky="nw")
+        ttk.Label(frame, text="当前状态", style="StatusTitle.TLabel").grid(row=1, column=0, sticky="nw", padx=(0, 12), pady=(10, 0))
+        status_value_label = ttk.Label(frame, text=format_status_detail(container["status"]))
+        status_value_label.grid(row=1, column=1, sticky="nw", pady=(10, 0))
+        ttk.Label(frame, text="日志说明", style="StatusTitle.TLabel").grid(row=2, column=0, sticky="nw", padx=(0, 12), pady=(10, 0))
+        hint_value_label = ttk.Label(frame, wraplength=660, justify="left")
+        hint_value_label.grid(row=2, column=1, sticky="nw", pady=(10, 0))
+
+        log_tail_controls = ttk.Frame(frame)
+        log_tail_controls.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        log_tail_var = tk.StringVar(value=str(initial_tail))
+        ttk.Label(log_tail_controls, text="日志条数").pack(side="left")
+        log_tail_entry = ttk.Entry(log_tail_controls, textvariable=log_tail_var, width=8)
+        log_tail_entry.pack(side="left", padx=(8, 0))
+        ttk.Label(log_tail_controls, text=f"留空默认 {self.DEFAULT_LOG_TAIL} 条").pack(side="left", padx=(8, 0))
+
+        text_container = ttk.Frame(frame)
+        text_container.grid(row=5, column=0, columnspan=2, sticky="nsew", pady=(14, 0))
+        text_container.columnconfigure(0, weight=1)
+        text_container.rowconfigure(0, weight=1)
+
+        text_area = tk.Text(text_container, wrap="word", font=("Segoe UI", 11), relief="solid", borderwidth=1)
+        text_scrollbar = ttk.Scrollbar(text_container, orient="vertical", command=text_area.yview)
+        text_area.configure(yscrollcommand=text_scrollbar.set)
+        text_area.configure(state="disabled")
+        text_area.grid(row=0, column=0, sticky="nsew")
+        text_scrollbar.grid(row=0, column=1, sticky="ns")
+
+        button_frame = ttk.Frame(dialog, padding=(16, 0, 16, 16))
+        button_frame.pack(fill="x")
+        copy_button = ttk.Button(button_frame, text="复制最近日志")
+        copy_button.pack(side="left")
+        refresh_button = ttk.Button(button_frame, text="重新查询")
+        refresh_button.pack(side="left", padx=(8, 0))
+        ttk.Button(button_frame, text="关闭", command=dialog.destroy).pack(side="right")
+
+        current_summary = {"text": ""}
+
+        def apply_diagnostic(current_diagnostic: dict[str, object]) -> None:
+            updated_container = dict(current_diagnostic["container"])
+            status_value_label.configure(text=format_status_detail(updated_container["status"]))
+            hint_parts: list[str] = []
+            if action_label:
+                hint_parts.append(f"最近操作：{action_label}")
+            if isinstance(elapsed_seconds, float):
+                hint_parts.append(f"耗时：{format_elapsed_seconds(elapsed_seconds)}")
+            requested_tail = current_diagnostic.get("requested_log_tail")
+            if isinstance(requested_tail, int):
+                hint_parts.append(f"当前展示最近 {requested_tail} 条日志")
+                log_tail_var.set(str(requested_tail))
+            hint_value_label.configure(text="；".join(hint_parts) if hint_parts else "可复制下方最近日志给其他同事或贴到问题单中。")
+            current_summary["text"] = str(current_diagnostic.get("error_summary", current_diagnostic.get("report", "")))
+            text_area.configure(state="normal")
+            text_area.delete("1.0", tk.END)
+            text_area.insert("1.0", current_summary["text"])
+            text_area.configure(state="disabled")
+
+        def on_dialog_reload_success(result: object) -> None:
+            if not dialog.winfo_exists():
+                return
+            refreshed_diagnostic = dict(result)
+            apply_diagnostic(refreshed_diagnostic)
+            self.set_status("日志已更新", f"已重新加载 {container['name']} 的最近日志摘要。", accent="success", reset_after_ms=2500)
+
+        def on_dialog_reload_error(error: object) -> None:
+            if not dialog.winfo_exists():
+                return
+            self.set_status("读取最近日志失败", str(error), accent="error")
+            messagebox.showerror("读取最近日志失败", str(error), parent=dialog)
+
+        def reload_dialog_logs() -> None:
+            requested_tail = self.resolve_requested_log_tail(log_tail_var.get(), parent=dialog)
+            if requested_tail is None:
+                return
+            self.set_status("读取日志中", f"正在读取 {container['name']} 最近 {requested_tail} 条范围内的日志摘要...", accent="info")
+            self.run_in_background(
+                lambda name=container["name"], tail=requested_tail: {**self.collect_container_diagnostics(name, logs_tail=tail), "requested_log_tail": tail},
+                on_dialog_reload_success,
+                on_dialog_reload_error,
+            )
+
+        copy_button.configure(command=lambda: self.copy_to_clipboard(current_summary["text"], f"已复制 {container['name']} 的最近日志"))
+        refresh_button.configure(command=reload_dialog_logs)
+        apply_diagnostic(diagnostic)
+
+        self.root.update_idletasks()
+        self.center_window(dialog, self.root)
+        dialog.focus_force()
+        dialog.wait_visibility()
+        dialog.lift()
+
+    def on_show_diagnostics_success(self, result: object) -> None:
+        diagnostic = dict(result)
+        container = dict(diagnostic["container"])
+        self.set_status("日志已准备好", f"已加载 {container['name']} 的最近日志摘要。", accent="success", reset_after_ms=3000)
+        self.open_container_diagnostics_dialog(diagnostic)
+
+    def on_show_diagnostics_error(self, error: object) -> None:
+        self.set_status("读取诊断失败", str(error), accent="error")
+        messagebox.showerror("读取最近日志失败", str(error))
+
+    def on_copy_error_info_success(self, result: object) -> None:
+        diagnostic = dict(result)
+        container = dict(diagnostic["container"])
+        self.copy_to_clipboard(str(diagnostic.get("error_summary", diagnostic["report"])), f"已复制 {container['name']} 的最近日志")
+
+    def on_copy_error_info_error(self, error: object) -> None:
+        self.set_status("复制失败", str(error), accent="error")
+        messagebox.showerror("复制最近日志失败", str(error))
+
     def run_in_background(self, worker: callable, on_success: callable, on_error: callable) -> None:
         if self.task_running:
             return
@@ -536,9 +837,9 @@ class DockerStarterApp:
         self.set_main_content_visible(True)
         self.populate_table()
         if self.pending_success_status is not None:
-            title, detail = self.pending_success_status
+            title, detail, accent = self.pending_success_status
             self.pending_success_status = None
-            self.set_status(title, detail, accent="success", reset_after_ms=3500)
+            self.set_status(title, detail, accent=accent, reset_after_ms=3500)
             return
 
         self.set_status("已完成", f"共加载 {len(self.containers)} 个容器", accent="success", reset_after_ms=3000)
@@ -972,9 +1273,8 @@ class DockerStarterApp:
         return "break"
 
     def open_selected_container_shell(self) -> None:
-        container = self.get_selected_container()
+        container = self.get_single_selected_container("进入容器终端")
         if not container:
-            self.show_usage_guidance("未选择容器", "请先在列表中单击选中一个容器，然后再点击“进入容器终端”，或在该容器上右键选择对应操作。")
             return
 
         if container["state"].strip().lower() != "running":
@@ -991,8 +1291,10 @@ class DockerStarterApp:
         self.set_status("已打开容器终端", f"已为 {container['name']} 打开交互终端，可直接执行容器内命令。", accent="success", reset_after_ms=3500)
 
     def open_selected_container_in_browser(self) -> None:
-        container = self.get_selected_container()
-        if not container or container["state"].strip().lower() != "running":
+        container = self.get_single_selected_container("打开浏览器")
+        if not container:
+            return
+        if container["state"].strip().lower() != "running":
             self.show_usage_guidance("无法打开浏览器", "请先选中一个运行中的容器；如果容器还没启动，请先启动后再打开浏览器。")
             return
 
@@ -1019,52 +1321,30 @@ class DockerStarterApp:
         self.set_status("已打开浏览器", f"已为 {container['name']} 打开 {url}", accent="success", reset_after_ms=3500)
 
     def show_selected_container_status(self) -> None:
-        container = self.get_selected_container()
+        container = self.get_single_selected_container("查看最近日志")
+        if not container:
+            return
+        requested_tail = self.DEFAULT_LOG_TAIL
+        self.set_status("读取日志中", f"正在读取 {container['name']} 最近 {requested_tail} 条范围内的日志摘要...", accent="info")
+        self.run_in_background(
+            lambda name=container["name"], tail=requested_tail: {**self.collect_container_diagnostics(name, logs_tail=tail), "requested_log_tail": tail},
+            self.on_show_diagnostics_success,
+            self.on_show_diagnostics_error,
+        )
+
+    def copy_selected_container_error_info(self) -> None:
+        container = self.get_single_selected_container("复制最近日志")
         if not container:
             return
 
-        browser_port = get_preferred_browser_port(container["ports"])
-        browser_url = f"http://localhost:{browser_port}" if browser_port else ""
+        requested_tail = self.DEFAULT_LOG_TAIL
 
-        dialog = tk.Toplevel(self.root)
-        dialog.title("容器状态详情")
-        dialog.geometry("560x360")
-        dialog.minsize(480, 280)
-        dialog.transient(self.root)
-        dialog.grab_set()
-        dialog.resizable(True, True)
-        self.register_modal_dialog(dialog)
-
-        frame = ttk.Frame(dialog, padding=16)
-        frame.pack(fill="both", expand=True)
-        frame.columnconfigure(1, weight=1)
-        frame.rowconfigure(3, weight=1)
-
-        ttk.Label(frame, text="容器", style="StatusTitle.TLabel").grid(row=0, column=0, sticky="nw", padx=(0, 12))
-        ttk.Label(frame, text=container["name"]).grid(row=0, column=1, sticky="nw")
-        ttk.Label(frame, text="状态", style="StatusTitle.TLabel").grid(row=1, column=0, sticky="nw", padx=(0, 12), pady=(12, 0))
-        ttk.Label(frame, text=format_state(container["state"])).grid(row=1, column=1, sticky="nw", pady=(12, 0))
-        ttk.Label(frame, text="端口", style="StatusTitle.TLabel").grid(row=2, column=0, sticky="nw", padx=(0, 12), pady=(12, 0))
-        ttk.Label(frame, text=format_ports(container["ports"])).grid(row=2, column=1, sticky="nw", pady=(12, 0))
-        ttk.Label(frame, text="地址", style="StatusTitle.TLabel").grid(row=3, column=0, sticky="nw", padx=(0, 12), pady=(12, 0))
-        ttk.Label(frame, text=browser_url or "无可用地址").grid(row=3, column=1, sticky="nw", pady=(12, 0))
-        ttk.Label(frame, text="详情", style="StatusTitle.TLabel").grid(row=4, column=0, sticky="nw", padx=(0, 12), pady=(12, 0))
-        detail_text = tk.Text(frame, height=7, wrap="word", font=("Segoe UI", 12), relief="solid", borderwidth=1)
-        detail_text.insert("1.0", format_status_detail(container["status"]))
-        detail_text.configure(state="disabled")
-        detail_text.grid(row=4, column=1, sticky="nsew", pady=(12, 0))
-
-        button_frame = ttk.Frame(dialog, padding=(16, 0, 16, 16))
-        button_frame.pack(fill="x")
-        ttk.Button(button_frame, text="复制容器名", command=lambda: self.copy_to_clipboard(container["name"], f"已复制容器名: {container['name']}"),).pack(side="left")
-        ttk.Button(button_frame, text="复制地址", command=lambda: self.copy_to_clipboard(browser_url, f"已复制地址: {browser_url}"), state="normal" if browser_url else "disabled").pack(side="left", padx=(8, 0))
-        ttk.Button(button_frame, text="关闭", command=dialog.destroy).pack(side="right")
-
-        self.root.update_idletasks()
-        self.center_window(dialog, self.root)
-        dialog.focus_force()
-        dialog.wait_visibility()
-        dialog.lift()
+        self.set_status("整理最近日志中", f"正在整理 {container['name']} 的最近日志摘要...", accent="info")
+        self.run_in_background(
+            lambda name=container["name"], tail=requested_tail: {**self.collect_container_diagnostics(name, logs_tail=tail), "requested_log_tail": tail},
+            self.on_copy_error_info_success,
+            self.on_copy_error_info_error,
+        )
 
     def on_tree_right_click(self, event: tk.Event) -> str | None:
         item_id = self.tree.identify_row(event.y)
@@ -1083,10 +1363,12 @@ class DockerStarterApp:
         can_open_browser = state_key == "running" and bool(browser_port)
         self.context_menu.add_command(label="启动容器", command=self.start_selected_container, state="disabled" if state_key == "running" else "normal")
         self.context_menu.add_command(label="停止容器", command=self.stop_selected_container, state="normal" if state_key == "running" else "disabled")
+        self.context_menu.add_command(label="重启容器", command=self.restart_selected_container)
         self.context_menu.add_command(label="打开浏览器", command=self.open_selected_container_in_browser, state="normal" if can_open_browser else "disabled")
         self.context_menu.add_command(label="进入容器终端", command=self.open_selected_container_shell, state="normal" if state_key == "running" else "disabled")
         self.context_menu.add_separator()
-        self.context_menu.add_command(label="查看状态详情", command=self.show_selected_container_status)
+        self.context_menu.add_command(label="查看最近日志", command=self.show_selected_container_status)
+        self.context_menu.add_command(label="复制最近日志", command=self.copy_selected_container_error_info)
 
         self.context_menu.tk_popup(event.x_root, event.y_root)
         self.context_menu.grab_release()
@@ -1096,61 +1378,94 @@ class DockerStarterApp:
         if self.task_running:
             return
 
-        selection = self.tree.selection()
-        if not selection:
-            self.show_usage_guidance("未选择容器", "请先在列表中单击选中一个容器，然后再点击“启动选中容器”，或在该容器上右键选择启动。")
+        containers = self.get_actionable_containers("start")
+        if not containers:
             return
 
-        selected_item = selection[0]
-        container_name = self.container_name_by_item_id.get(selected_item)
-        if not container_name:
-            self.show_usage_guidance("不能启动分组", "当前选中的是分组标题。请展开分组后选择具体容器，再执行启动操作。")
-            return
+        container_names = [container["name"] for container in containers]
+        target_text = container_names[0] if len(container_names) == 1 else f"{len(container_names)} 个容器"
+        self.set_status("启动中", f"正在启动 {target_text}，并检查是否成功进入运行状态...", accent="warning")
+        self.run_in_background(lambda names=container_names: self.collect_operation_diagnostics(names, "start"), self.on_start_batch_success, self.on_batch_action_error)
 
-        self.set_status("启动中", f"正在启动容器 {container_name}...", accent="warning")
-        self.run_in_background(lambda: self.service.start_container(container_name), self.on_start_success, self.on_start_error)
+    def on_start_batch_success(self, result: object) -> None:
+        results = list(result)
+        succeeded = [item for item in results if bool(item.get("ok")) and bool(item.get("still_running"))]
+        exited = [item for item in results if bool(item.get("ok")) and not bool(item.get("still_running"))]
+        failed = [item for item in results if not bool(item.get("ok"))]
+        total_elapsed = sum(float(item.get("elapsed_seconds", 0.0)) for item in results)
 
-    def on_start_success(self, result: object) -> None:
-        container_name = str(result)
-        container = self.service.get_container(container_name)
-        if container is not None and container["state"].strip().lower() != "running":
-            self.containers = self.service.list_containers()
-            self.populate_table()
-            self.set_status("已退出", f"容器 {container_name} 启动后又退出了。当前状态: {format_status_detail(container['status'])}。这通常是容器主进程结束，不是工具自动关闭。", accent="warning")
-            return
+        if failed:
+            self.pending_success_status = ("启动存在失败", f"成功 {len(succeeded)} 个，失败 {len(failed)} 个，总耗时 {format_elapsed_seconds(total_elapsed)}。", "warning")
+        elif exited:
+            self.pending_success_status = ("启动后又退出", f"已有 {len(exited)} 个容器启动后立即退出，总耗时 {format_elapsed_seconds(total_elapsed)}。", "warning")
+        else:
+            self.pending_success_status = ("已启动", f"成功启动 {len(succeeded)} 个容器，总耗时 {format_elapsed_seconds(total_elapsed)}。", "success")
 
-        self.pending_success_status = ("已启动", f"容器 {container_name} 已成功启动")
         self.refresh_containers()
 
-    def on_start_error(self, error: object) -> None:
-        self.set_status("启动失败", str(error), accent="error")
-        messagebox.showerror("启动失败", str(error))
+        problem_items = failed or exited
+        if len(problem_items) == 1:
+            self.open_container_diagnostics_dialog(problem_items[0])
+        elif problem_items:
+            details = "\n\n".join(str(item.get("report", "")) for item in problem_items[:3])
+            messagebox.showwarning("启动诊断", f"本次启动存在异常，请重点检查以下容器：\n\n{details}")
 
     def stop_selected_container(self) -> None:
         if self.task_running:
             return
 
-        selection = self.tree.selection()
-        if not selection:
-            self.show_usage_guidance("未选择容器", "请先在列表中单击选中一个容器，然后再点击“停止选中容器”，或在该容器上右键选择停止。")
+        containers = self.get_actionable_containers("stop")
+        if not containers:
             return
 
-        selected_item = selection[0]
-        container_name = self.container_name_by_item_id.get(selected_item)
-        if not container_name:
-            self.show_usage_guidance("不能停止分组", "当前选中的是分组标题。请展开分组后选择具体容器，再执行停止操作。")
-            return
+        container_names = [container["name"] for container in containers]
+        target_text = container_names[0] if len(container_names) == 1 else f"{len(container_names)} 个容器"
+        self.set_status("停止中", f"正在停止 {target_text}...", accent="warning")
+        self.run_in_background(lambda names=container_names: self.service.batch_stop_containers(names), self.on_stop_batch_success, self.on_batch_action_error)
 
-        self.set_status("停止中", f"正在停止容器 {container_name}...", accent="warning")
-        self.run_in_background(lambda: self.service.stop_container(container_name), self.on_stop_success, self.on_stop_error)
-
-    def on_stop_success(self, result: object) -> None:
-        self.pending_success_status = ("已停止", f"容器 {result} 已成功停止")
+    def on_stop_batch_success(self, result: object) -> None:
+        results = list(result)
+        succeeded = [item for item in results if bool(item.get("ok"))]
+        failed = [item for item in results if not bool(item.get("ok"))]
+        total_elapsed = sum(float(item.get("elapsed_seconds", 0.0)) for item in results)
+        accent = "warning" if failed else "success"
+        self.pending_success_status = ("已停止", f"成功停止 {len(succeeded)} 个容器，失败 {len(failed)} 个，总耗时 {format_elapsed_seconds(total_elapsed)}。", accent)
         self.refresh_containers()
+        if failed:
+            detail = "\n".join(build_operation_error_message("停止", str(item.get("error", "")), float(item.get("elapsed_seconds", 0.0))) for item in failed[:3])
+            messagebox.showerror("停止失败", detail)
 
-    def on_stop_error(self, error: object) -> None:
-        self.set_status("停止失败", str(error), accent="error")
-        messagebox.showerror("停止失败", str(error))
+    def restart_selected_container(self) -> None:
+        if self.task_running:
+            return
+
+        containers = self.get_actionable_containers("restart")
+        if not containers:
+            return
+
+        container_names = [container["name"] for container in containers]
+        target_text = container_names[0] if len(container_names) == 1 else f"{len(container_names)} 个容器"
+        self.set_status("重启中", f"正在重启 {target_text}，并检查最近退出原因...", accent="warning")
+        self.run_in_background(lambda names=container_names: self.collect_operation_diagnostics(names, "restart"), self.on_restart_batch_success, self.on_batch_action_error)
+
+    def on_restart_batch_success(self, result: object) -> None:
+        results = list(result)
+        succeeded = [item for item in results if bool(item.get("ok")) and bool(item.get("still_running"))]
+        failed = [item for item in results if not bool(item.get("ok")) or not bool(item.get("still_running"))]
+        total_elapsed = sum(float(item.get("elapsed_seconds", 0.0)) for item in results)
+        accent = "warning" if failed else "success"
+        self.pending_success_status = ("重启完成", f"成功 {len(succeeded)} 个，需关注 {len(failed)} 个，总耗时 {format_elapsed_seconds(total_elapsed)}。", accent)
+        self.refresh_containers()
+        if len(failed) == 1:
+            self.open_container_diagnostics_dialog(failed[0])
+        elif failed:
+            detail = "\n\n".join(str(item.get("report", "")) for item in failed[:3])
+            messagebox.showwarning("重启诊断", detail)
+
+    def on_batch_action_error(self, error: object) -> None:
+        message = str(error)
+        self.set_status("执行失败", message, accent="error")
+        messagebox.showerror("容器操作失败", message)
 
     def on_close(self) -> None:
         self.console_writer.close()

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
+import time
 
 from .helpers import normalize_docker_error
 
@@ -25,6 +27,44 @@ class DockerService:
 
         return [wsl_path, "--", "docker"]
 
+    def decode_output(self, payload: bytes) -> str:
+        if not payload:
+            return ""
+
+        candidates: list[str] = []
+        for encoding in ("utf-8", "utf-8-sig", "gb18030", "cp936"):
+            try:
+                decoded = payload.decode(encoding)
+                candidates.append(self.repair_mojibake_text(decoded))
+            except UnicodeDecodeError:
+                continue
+
+        if not candidates:
+            candidates.append(self.repair_mojibake_text(payload.decode("utf-8", errors="replace")))
+
+        return max(candidates, key=self.score_decoded_text)
+
+    def repair_mojibake_text(self, text: str) -> str:
+        cleaned = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text).replace("\x00", "")
+        candidates = [cleaned]
+
+        for source_encoding in ("latin1", "cp1252"):
+            for target_encoding in ("utf-8", "gb18030"):
+                try:
+                    repaired = cleaned.encode(source_encoding).decode(target_encoding)
+                except (UnicodeEncodeError, UnicodeDecodeError):
+                    continue
+                candidates.append(repaired)
+
+        return max(candidates, key=self.score_decoded_text)
+
+    def score_decoded_text(self, text: str) -> int:
+        chinese_chars = sum(1 for char in text if "\u4e00" <= char <= "\u9fff")
+        printable_chars = sum(1 for char in text if char.isprintable() or char in "\r\n\t")
+        replacement_chars = text.count("�")
+        suspicious_tokens = sum(text.count(token) for token in ("鍚", "浠", "銆", "鈥", "锟", "Ã", "Ð", "æ", "ç", "å"))
+        return printable_chars + chinese_chars * 3 - replacement_chars * 10 - suspicious_tokens * 6
+
     def run(self, *args: str) -> str:
         command = [*self.resolve_command(), *args]
         if self.console_writer is not None:
@@ -33,26 +73,26 @@ class DockerService:
             completed = subprocess.run(
                 command,
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 check=False,
             )
         except OSError as exc:
             raise DockerCommandError(str(exc)) from exc
 
+        stdout_text = self.decode_output(completed.stdout)
+        stderr_text = self.decode_output(completed.stderr)
+
         if completed.returncode != 0:
-            message = completed.stderr.strip() or completed.stdout.strip() or "Docker 命令执行失败"
+            message = stderr_text.strip() or stdout_text.strip() or "Docker 命令执行失败"
             if self.console_writer is not None:
                 self.console_writer.write_line(message)
             raise DockerCommandError(normalize_docker_error(message))
 
         if self.console_writer is not None:
-            output = completed.stdout.strip()
+            output = stdout_text.strip()
             if output:
                 self.console_writer.write_line(output)
 
-        return completed.stdout
+        return stdout_text
 
     def list_containers(self) -> list[dict[str, str]]:
         output = self.run("ps", "-a", "--format", "{{json .}}")
@@ -76,6 +116,19 @@ class DockerService:
 
         return containers
 
+    def inspect_container(self, container_name: str) -> dict[str, object]:
+        output = self.run("inspect", container_name)
+        payload = json.loads(output)
+        if not isinstance(payload, list) or not payload:
+            raise DockerCommandError(f"无法读取容器 {container_name} 的详情")
+        inspected = payload[0]
+        if not isinstance(inspected, dict):
+            raise DockerCommandError(f"容器 {container_name} 的详情格式无效")
+        return inspected
+
+    def get_container_logs(self, container_name: str, tail: int = 200) -> str:
+        return self.run("logs", "--tail", str(tail), container_name).strip()
+
     def start_container(self, container_name: str) -> str:
         started = self.run("start", container_name)
         return started.strip() or container_name
@@ -83,6 +136,44 @@ class DockerService:
     def stop_container(self, container_name: str) -> str:
         stopped = self.run("stop", container_name)
         return stopped.strip() or container_name
+
+    def restart_container(self, container_name: str) -> str:
+        restarted = self.run("restart", container_name)
+        return restarted.strip() or container_name
+
+    def batch_start_containers(self, container_names: list[str]) -> list[dict[str, object]]:
+        return self.run_batch_operation(container_names, self.start_container)
+
+    def batch_stop_containers(self, container_names: list[str]) -> list[dict[str, object]]:
+        return self.run_batch_operation(container_names, self.stop_container)
+
+    def batch_restart_containers(self, container_names: list[str]) -> list[dict[str, object]]:
+        return self.run_batch_operation(container_names, self.restart_container)
+
+    def run_batch_operation(self, container_names: list[str], operation: callable) -> list[dict[str, object]]:
+        results: list[dict[str, object]] = []
+        for container_name in container_names:
+            started_at = time.perf_counter()
+            try:
+                result = operation(container_name)
+                results.append(
+                    {
+                        "name": container_name,
+                        "ok": True,
+                        "result": result,
+                        "elapsed_seconds": time.perf_counter() - started_at,
+                    }
+                )
+            except DockerCommandError as exc:
+                results.append(
+                    {
+                        "name": container_name,
+                        "ok": False,
+                        "error": str(exc),
+                        "elapsed_seconds": time.perf_counter() - started_at,
+                    }
+                )
+        return results
 
     def get_container(self, container_name: str) -> dict[str, str] | None:
         for container in self.list_containers():

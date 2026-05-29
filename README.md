@@ -122,6 +122,7 @@ dist/Docker启动工具.exe
 
 - 根目录 `Docker启动工具.exe` 会随源码一起纳入 Git，方便 Windows 用户拉取后直接使用
 - 如果修改了源码，需要重新执行 `scripts\build_exe.bat` 更新仓库中的 exe
+- `build/` 是重新打包时自动生成的中间目录，不需要纳入仓库
 - `dist/` 目录仍然保持忽略，避免提交整套中间构建产物
 
 ## 目录结构
@@ -131,12 +132,10 @@ docker_start/
 ├─ Docker启动工具.exe
 ├─ README.md
 ├─ assets/
-├─ build/
 ├─ config/
 ├─ dist/
 ├─ scripts/
 │  ├─ build_exe.bat
-│  ├─ gitignore.example
 │  └─ requirements-dev.txt
 └─ src/
 	├─ app.py

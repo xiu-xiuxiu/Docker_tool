@@ -1,6 +1,4 @@
 __pycache__/
+*.py[cod]
 build/
 dist/
-*.spec
-config.json
-assets/*.tmp

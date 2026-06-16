@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 import threading
@@ -61,8 +62,7 @@ class DockerStarterApp:
         self.startup_load_pending = True
         self.modal_dialogs: list[tk.Toplevel] = []
 
-        self.console_writer.ensure_console()
-        self.service.set_console_writer(self.console_writer)
+        self.configure_debug_console()
         self.configure_styles()
         self.build_ui()
         self.apply_window_icon()
@@ -71,8 +71,17 @@ class DockerStarterApp:
         self.root.bind("<Map>", self.on_root_map, add="+")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.show_startup_state()
-        self.root.after(150, self.console_writer.minimize_console)
         self.root.after(80, self.refresh_containers)
+
+    def configure_debug_console(self) -> None:
+        debug_console_enabled = os.environ.get("DOCKER_START_DEBUG_CONSOLE", "").strip().lower() in {"1", "true", "yes", "on"}
+        if not debug_console_enabled:
+            self.service.set_console_writer(None)
+            return
+
+        self.console_writer.ensure_console()
+        self.service.set_console_writer(self.console_writer)
+        self.root.after(150, self.console_writer.minimize_console)
 
     def configure_styles(self) -> None:
         default_font = tkfont.nametofont("TkDefaultFont")

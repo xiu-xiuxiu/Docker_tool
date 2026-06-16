@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -35,6 +36,18 @@ class DockerService:
     def set_console_writer(self, console_writer: object | None) -> None:
         self.console_writer = console_writer
 
+    def get_hidden_subprocess_kwargs(self) -> dict[str, object]:
+        if os.name != "nt":
+            return {}
+
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = 0
+        return {
+            "startupinfo": startupinfo,
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        }
+
     def resolve_command(self) -> list[str]:
         wsl_path = self.resolve_wsl_path()
         if not wsl_path:
@@ -62,6 +75,7 @@ class DockerService:
                 [wsl_path, "--", "sh", "-lc", "exit 0"],
                 capture_output=True,
                 check=False,
+                **self.get_hidden_subprocess_kwargs(),
             )
         except OSError:
             return
@@ -115,6 +129,19 @@ class DockerService:
         suspicious_tokens = sum(text.count(token) for token in ("鍚", "浠", "銆", "鈥", "锟", "Ã", "Ð", "æ", "ç", "å"))
         return printable_chars + chinese_chars * 3 - replacement_chars * 10 - suspicious_tokens * 6
 
+    def summarize_console_output(self, args: tuple[str, ...], output: str) -> str:
+        normalized = output.strip()
+        if not normalized:
+            return ""
+
+        if args[:2] == ("ps", "-a"):
+            return f"[docker ps] returned {len(normalized.splitlines())} container records"
+
+        if len(normalized) > 4000:
+            return f"{normalized[:4000]}\n...[truncated]"
+
+        return normalized
+
     def run(self, *args: str) -> str:
         command = [*self.resolve_command(), *args]
         if self.console_writer is not None:
@@ -124,6 +151,7 @@ class DockerService:
                 command,
                 capture_output=True,
                 check=False,
+                **self.get_hidden_subprocess_kwargs(),
             )
         except OSError as exc:
             raise DockerCommandError(str(exc)) from exc
@@ -138,7 +166,7 @@ class DockerService:
             raise DockerCommandError(normalize_docker_error(message))
 
         if self.console_writer is not None:
-            output = stdout_text.strip()
+            output = self.summarize_console_output(args, stdout_text)
             if output:
                 self.console_writer.write_line(output)
 
@@ -248,19 +276,15 @@ class DockerService:
         return None
 
     def open_container_shell(self, container_name: str) -> None:
-        ubuntu_launcher = self.resolve_ubuntu_launcher_path()
-        if not ubuntu_launcher:
-            raise DockerCommandError("未找到 Ubuntu 启动器。请先安装 Ubuntu 发行版并启用其命令别名后再重试。")
+        wsl_path = self.resolve_wsl_path()
+        if not wsl_path:
+            raise DockerCommandError("未找到 WSL。请先安装并启用 WSL 后再运行此工具。")
 
         escaped_name = container_name.replace("'", "'\"'\"'")
-        script = (
-            f"docker exec -it '{escaped_name}' bash "
-            f"|| docker exec -it '{escaped_name}' sh; "
-            "exec bash -i"
-        )
+        script = f"docker exec -it '{escaped_name}' bash || docker exec -it '{escaped_name}' sh"
         try:
             subprocess.Popen(
-                [ubuntu_launcher, "run", "bash", "-lc", script],
+                [wsl_path, "--", "sh", "-lc", script],
                 creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
             )
         except OSError as exc:
